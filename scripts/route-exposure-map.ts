@@ -130,6 +130,12 @@ export const ROUTE_EXPOSURE: Record<string, Expectation> = {
   '/auth/accept': { kind: 'page' },
   '/deactivated': { kind: 'page' },
   '/account-cancelled': { kind: 'page' },
+  // 2026-11-26 — the neutral destination for a gate read that FAILED.
+  // Public for the same reason /account-cancelled is: its whole premise
+  // is that auth may be the shaky thing, so requiring auth to open it
+  // would make it unreachable exactly when it is needed. Client
+  // component (reads ?from= for its retry target), hence `page`.
+  '/account-unverified': { kind: 'page' },
   '/signup': {
     kind: 'page',
     note: 'Client component: serves a shell to crawlers. Deliberately NOT `content` — that gap is filed as docs/backlog/signup-client-shell-no-crawler-content-2026-09-23.md. Change to `content` when it renders server-side.',

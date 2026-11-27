@@ -11,14 +11,20 @@
 //   1. SELECT companies row by name (authenticated session client per
 //      audit-pass Item 6 — companies RLS Policy 2 permits SELECT to any
 //      authenticated user for is_active=true rows).
-//   2. Defensive null-check: if companies row is missing OR account_state
-//      is null/undefined, fail CLOSED — redirect to /account-cancelled.
-//      This handles the edge case where a cancelled company has
-//      is_active=false (legacy soft-delete) and the RLS SELECT returns
-//      no rows. The customer slipping past the cancelled gate is the
-//      bigger risk; over-aggressive cancellation lockout is the safer
-//      failure mode (customer surfaces via the /account-cancelled
-//      support CTA + we diagnose the data integrity issue from there).
+//   2. Defensive null-check: if the companies row is missing AND the read
+//      returned NO error, fail CLOSED — redirect to /account-cancelled.
+//      That is the genuine-orphan case: a cancelled company with
+//      is_active=false (legacy soft-delete) whose RLS SELECT returns no
+//      rows, or a user_roles.company matching nothing.
+//
+//      🔴 2026-11-26 — a READ ERROR is NOT that case and no longer
+//      lands here. The read used to discard its error, so a 42501 on an
+//      expiring token was indistinguishable from "no such company" and
+//      an active subscriber was told their account was cancelled (A1's
+//      main CA, fixed by a hard refresh). A failed read now refreshes
+//      the session, retries once, and on a second failure routes to
+//      /account-unverified — never the cancelled screen, never a
+//      signOut. See app/lib/account-state-read.ts.
 //   3. Call gateAccountState — if 'redirect', navigate + signal caller.
 //   4. If 'allow_with_banner' (past_due variant only — suspended is now
 //      a redirect per the 4.3 era-shift), return banner props for the
@@ -37,6 +43,22 @@ import {
   type AccountState,
 } from './account-state'
 import type { PastDueBannerProps } from '../components/PastDueBanner'
+import { readCompanyGateRow, unverifiedHref, type GatePortal } from './account-state-read'
+
+/**
+ * Which portal is asking, for the failure count. The helper is called
+ * from three portals and `userRole` is what distinguishes them; a
+ * leasing agent rides the manager portal, so it maps there. Anything
+ * unrecognised reports as 'manager' rather than inventing a portal —
+ * the count is for locating failures, and a wrong-but-plausible label
+ * is worse than the nearest true one.
+ */
+function portalOf(userRole?: string): GatePortal {
+  if (userRole === 'driver') return 'driver'
+  if (userRole === 'resident') return 'resident'
+  if (userRole === 'company_admin') return 'company_admin'
+  return 'manager'
+}
 
 export type PortalGateResult =
   | { redirected: true }
@@ -58,18 +80,30 @@ export async function evaluatePortalGate(
   companyName: string,
   userRole?: string,
 ): Promise<PortalGateResult> {
-  const { data: companyRow } = await supabase
-    .from('companies')
-    .select('id, name, display_name, account_state, past_due_grace_until')
-    .ilike('name', companyName)
-    .maybeSingle()
+  // 🔴 2026-11-26 — THROUGH readCompanyGateRow, WHICH CAPTURES THE
+  // ERROR. The old shape discarded it, so a failure to read became a
+  // verdict of cancelled for whichever portal hit it. Same defect as
+  // the CA gate, same fix, one implementation.
+  const read = await readCompanyGateRow(
+    supabase, companyName, portalOf(userRole),
+    'id, name, display_name, account_state, past_due_grace_until',
+  )
 
-  // Defensive null-check — fail CLOSED. Covers:
-  //  • RLS-blocked SELECT (e.g., is_active=false on cancelled companies)
-  //  • Orphaned user_roles (company name doesn't match any companies row)
-  //  • Race condition between cron transition + portal mount
-  // In all cases, redirecting to /account-cancelled is safer than allowing
-  // through with unknown company state.
+  // We could not establish the state. Neutral page, never the cancelled
+  // screen, never a sign-out — the session is what the retry needs.
+  if (read.kind === 'unverified') {
+    if (typeof window !== 'undefined') {
+      window.location.href = unverifiedHref(portalOf(userRole))
+    }
+    return { redirected: true }
+  }
+
+  const companyRow = read.kind === 'row' ? read.row : null
+
+  // Genuinely absent with NO error — fail CLOSED, unchanged. Covers:
+  //  • Orphaned user_roles (company name matches no companies row)
+  //  • cancelled companies hidden by RLS on is_active=false
+  //  • a race between the cron transition and the portal mount
   if (!companyRow || !companyRow.account_state) {
     if (typeof window !== 'undefined') {
       window.location.href = '/account-cancelled'

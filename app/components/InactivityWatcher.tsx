@@ -61,6 +61,7 @@ const SKIP_PATH_PREFIXES = [
   '/register',
   '/visitor',
   '/account-cancelled',
+  '/account-unverified',
 ]
 
 function isSkippedPath(pathname: string): boolean {

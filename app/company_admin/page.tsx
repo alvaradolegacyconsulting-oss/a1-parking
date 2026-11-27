@@ -22,6 +22,7 @@ import { scrollAndFocusEditPanel } from '../lib/scroll-focus-edit'
 import { useResolvedLogo, getCachedLogoUrl, getPlatformLogoUrl } from '../lib/logo'
 import { getCompanyContext, getLimit, isUnderLimit, getUpgradePrompt, hasFeature, getCachedCompanyId, getEffectivePropertyLimit, limitIsUnlimited } from '../lib/tier'
 import { formatTimestamp, formatDate, formatDateLong, formatTime } from '../lib/format-time'
+import { readCompanyGateRow, unverifiedHref } from '../lib/account-state-read'
 import { propertyCapMessage } from '../lib/property-cap-message'
 
 // 2026-08-08 — three-state severity palette for the explicit-severity
@@ -825,23 +826,37 @@ export default function CompanyAdminPortal() {
     //   past_due    → render banner above portal, allow normal use
     //   suspended   → /account-suspended (hard redirect; can re-auth to pay)
     //   cancelled   → /account-cancelled (signOut + hard redirect)
-    //   null row    → fail CLOSED to /account-cancelled (covers RLS-blocked
-    //                 SELECT + orphaned user_roles + cancelled+is_active=false
-    //                 legacy soft-delete edge case)
+    //   null row, no error → fail CLOSED to /account-cancelled (orphaned
+    //                 user_roles + cancelled+is_active=false legacy
+    //                 soft-delete edge case)
+    //   READ ERROR  → 2026-11-26: refreshSession + one retry, then
+    //                 /account-unverified. NOT the cancelled screen, and
+    //                 no signOut. An RLS or token failure used to land on
+    //                 the fail-closed branch above and tell an active
+    //                 subscriber their account was cancelled.
     if (roleData.role !== 'admin' && roleData.company) {
-      const { data: companyRow } = await supabase
-        .from('companies')
-        // Phase A: bulk_onboarding_enabled rides along on the query
-        // that is already happening rather than adding a second one.
-        // Verified a company_admin can read the column before adding it
-        // here — a column-grant refusal would have failed this select
-        // and sent every CA to /account-cancelled on the null-check
-        // below.
-        .select('id, name, display_name, account_state, past_due_grace_until, bulk_onboarding_enabled')
-        .ilike('name', roleData.company)
-        .maybeSingle()
-      // Defensive null-check — fail closed. See app/lib/portal-account-gate.ts
-      // header for the same pattern applied to the 3 customer portals.
+      // 🔴 2026-11-26 — THROUGH readCompanyGateRow, WHICH CAPTURES THE
+      // ERROR. This read used to discard it, so `data: null` from a
+      // 42501 on an expiring token was indistinguishable from "no such
+      // company" and an active subscriber was told their account was
+      // cancelled. The helper retries once after refreshSession and
+      // counts every failure. See app/lib/account-state-read.ts.
+      //
+      // Phase A: bulk_onboarding_enabled rides along on the query that
+      // is already happening rather than adding a second one.
+      const read = await readCompanyGateRow(
+        supabase, roleData.company, 'company_admin',
+        'id, name, display_name, account_state, past_due_grace_until, bulk_onboarding_enabled',
+        authUser.email,
+      )
+      // A failure to READ is not a verdict. Neutral page, no sign-out.
+      if (read.kind === 'unverified') {
+        window.location.href = unverifiedHref('company_admin')
+        return
+      }
+      const companyRow = read.kind === 'row' ? read.row : null
+      // Genuinely absent, with no error: orphaned user_roles or the
+      // legacy soft-delete edge case. Terminal, unchanged.
       if (!companyRow || !companyRow.account_state) {
         window.location.href = '/account-cancelled'
         return

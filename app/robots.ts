@@ -57,6 +57,7 @@ export default function robots(): MetadataRoute.Robots {
           '/visitor-select',
           '/api/',
           '/account-cancelled',
+          '/account-unverified',
         ],
       },
     ],
