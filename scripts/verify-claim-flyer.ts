@@ -28,6 +28,7 @@ import { startDevServer, portBusy, type DevServer } from './lib/dev-server'
 import { say, warn } from './lib/safe-log'
 import net from 'net'
 import fs from 'fs'
+import { createClient } from '@supabase/supabase-js'
 import { showClaimFlyer, claimFlyerUrl } from '../app/lib/claim-flyer'
 import { qrSignCopy, type QRSignKind } from '../app/lib/qr-print'
 
@@ -35,11 +36,46 @@ process.stdout.on('error', (e: NodeJS.ErrnoException) => { if (e.code !== 'EPIPE
 
 const PORT = 3991
 const BASE = `http://127.0.0.1:${PORT}`
+
+// 🔴 2026-12-04 — THIS GATE NOW NEEDS ITS FIXTURE TO EXIST.
+// /claim resolves the property server-side before it renders anything
+// (app/lib/claim-link-resolve.ts). Until then this gate fetched a URL
+// for a property name that was never in the database and the page
+// rendered the form anyway — so the "page names the property" assertion
+// was passing on a page no real resident could ever have reached. The
+// canary below is created, asserted, and deleted; the awkward name is
+// the point of it, so the name is unchanged.
+const CANARY_PROP = 'Oak & Vine #2'
+const CANARY_CO = 'Test-LEGACY'
+let canaryId: number | null = null
+
+const envText = fs.readFileSync('.env.local', 'utf8')
+const envVal = (k: string) => (envText.match(new RegExp('^' + k + '=(.*)$', 'm'))?.[1] || '').trim()
+const db = createClient(envVal('NEXT_PUBLIC_SUPABASE_URL'), envVal('SUPABASE_SERVICE_ROLE_KEY'),
+  { auth: { persistSession: false } })
+
+/** Idempotent, checked, and verified by read-back. */
+const removeCanary = async () => {
+  if (canaryId == null) return
+  const id = canaryId
+  const { error } = await db.from('properties').delete().eq('id', id).select('id')
+  if (error) { warn(`🔴 could not delete canary property id ${id}: ${error.message}`); return }
+  const { data } = await db.from('properties').select('id').eq('id', id).maybeSingle()
+  if (data) { warn(`🔴 canary property id ${id} ("${CANARY_PROP}") STILL EXISTS — delete it by hand`); return }
+  canaryId = null
+  say(`   ↩ removed the canary property "${CANARY_PROP}"`)
+}
 let fails = 0
 const chk = (n: string, ok: boolean, d = '') => { if (!ok) fails++; console.log(`${ok ? '✅' : '❌'} ${n}${d ? '\n       ' + d : ''}`) }
 
 let srv: DevServer | null = null
-const stop = async () => { if (srv) { await srv.stop(); srv = null; say('   ↩ stopped the server this gate started (whole process group)') } }
+const stop = async () => {
+  if (srv) { await srv.stop(); srv = null; say('   ↩ stopped the server this gate started (whole process group)') }
+  // 🔴 The canary goes on EVERY exit path, signals included: `finally`
+  // does not run on a signal, which is how an earlier gate in this repo
+  // left a fixture property sitting in production.
+  await removeCanary()
+}
 let dying = false
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGPIPE'] as const) {
   process.on(sig, () => { if (dying) return; dying = true
@@ -129,8 +165,25 @@ const main = async () => {
   srv = await startDevServer(PORT)
   if (!srv) { console.error('🔴 server did not come up'); process.exit(2) }
 
+  // 🔴 The fixture, created and asserted before anything is measured.
+  // A gate whose setup silently failed would report the refusal screen
+  // as an encoding bug.
+  const ins = await db.from('properties')
+    .insert({ name: CANARY_PROP, company: CANARY_CO, is_active: true })
+    .select('id, name, is_active').single()
+  if (ins.error || !ins.data) {
+    console.error(`🔴 could not create the canary property: ${ins.error?.message}`)
+    await stop(); process.exit(2)
+  }
+  canaryId = ins.data.id as number
+  if (ins.data.name !== CANARY_PROP || ins.data.is_active !== true) {
+    console.error(`🔴 canary is not what was asked for: ${JSON.stringify(ins.data)}`)
+    await stop(); process.exit(2)
+  }
+  say(`   canary property "${CANARY_PROP}" created in ${CANARY_CO} (id ${canaryId})`)
+
   // The SAME builder the flyer uses, against the awkward name.
-  const live = claimFlyerUrl(BASE, nasty, 'A1 Wrecker llc')
+  const live = claimFlyerUrl(BASE, nasty, CANARY_CO)
   const r = await fetch(live)
   const html = await r.text()
   chk('🔴 the printed URL resolves to the claim page', r.status === 200, `HTTP ${r.status} · ${live}`)
@@ -139,10 +192,16 @@ const main = async () => {
     'if the encoding were wrong the resident would see a different property name than the one on the sign in their hand')
   chk('   ...and asks for an email and nothing else',
     html.includes('claim-email') && !/Step 1 of 3/.test(html) && !/type="password"/.test(html))
+  // 🔴 And the two halves of that now mean something together: the name
+  // survived the URL encoding AND the resolver's ilike escaping, which
+  // is a second thing `&` and `#` could have broken.
+  chk('🔴 ...so an awkward name survives BOTH the URL and the ilike escape',
+    html.includes('claim-email') && !/Setup link not recognized/.test(html),
+    'the resolver refused a property that genuinely exists — the escape or the match is wrong')
 
   await stop()
   console.log(`\n${fails === 0 ? '✅ all green' : `❌ ${fails} failed`}`)
   process.exit(fails === 0 ? 0 : 1)
 }
 
-main().catch(e => { console.error('🔴', (e as Error).message); stop(); process.exit(2) })
+main().catch(async e => { console.error('🔴', (e as Error).message); await stop(); process.exit(2) })
