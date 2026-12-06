@@ -621,9 +621,24 @@ export default function PmResidentCrm({
 
           <div style={{ maxHeight: '600px', overflow: 'auto' }}>
             {filtered.length === 0 ? (
+              /* 🔴 TWO DIFFERENT EMPTIES, TWO DIFFERENT SENTENCES
+                 (2026-12-06). "Try a different filter or search" is
+                 advice that only works when there is something to find.
+                 On a visitor-only property — A1 has several — there are
+                 genuinely no residents, and telling the manager to adjust
+                 a filter implies the list is being hidden from them. That
+                 reading is what made the old red banner plausible. The
+                 property-level empty is a plain statement of fact, with
+                 no instruction attached. */
               <div style={{ padding: '44px 20px', textAlign: 'center', color: C.faint }}>
-                <div style={{ fontSize: '15px', color: C.muted, marginBottom: '5px' }}>No residents match</div>
-                Try a different filter or search.
+                {crmResidents.length === 0 ? (
+                  <div style={{ fontSize: '15px', color: C.muted }}>No residents at this property.</div>
+                ) : (
+                  <>
+                    <div style={{ fontSize: '15px', color: C.muted, marginBottom: '5px' }}>No residents match</div>
+                    Try a different filter or search.
+                  </>
+                )}
               </div>
             ) : filtered.map(r => (
               <ListRow

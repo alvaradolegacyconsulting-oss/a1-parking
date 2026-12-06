@@ -43,6 +43,7 @@ import { eligibleAgainAt } from '../lib/visitor-pass-cap'
 import { FEATURE_FLAGS } from '../lib/feature-flags'
 import { PLATE_STATUS_META, type PlateStatus } from '../lib/plate-status'
 import { escapeIlikeValue } from '../lib/supabase-query-escape'
+import { classifyResidentsRead } from '../lib/residents-read-state'
 import { formatTimestamp, formatDate, formatTime } from '../lib/format-time'
 import { buildBulkApproveSummary } from '../lib/bulk-approve-summary'
 import {
@@ -271,6 +272,25 @@ export default function ManagerPortal() {
   // property to overwrite state with the wrong data (usually zero
   // rows). See feedback_last_write_wins_race_on_state_fetch.md.
   const fetchResidentsToken = useRef(0)
+  // Which property the residents/pendingResidents state belongs to, and
+  // how many rows it holds (2026-12-06).
+  //
+  // 🔴 WHY A REF AND NOT `residents.length`. The suspicious-empty branch
+  // below needs to know "did rows exist FOR THIS PROPERTY." Reading
+  // `residents.length` answers a different question: React closures
+  // snapshot at render, and switchProperty's clears are batched with the
+  // fetchAll call that follows them, so at the moment the branch runs the
+  // closure still reports the PREVIOUS property's row count. That is the
+  // Dec 6 bug: 277 Alden rows made a legitimately empty McClendon look
+  // like a blocked read. A ref is written synchronously, so it describes
+  // what state actually holds rather than what it held at last render.
+  //
+  // null = state holds no property's rows (first load, or just cleared by
+  // switchProperty). Written ONLY where residents state is written, and
+  // deliberately NOT written on the error / suspicious-empty / superseded
+  // paths — those preserve prior state, so the tag must keep describing
+  // the property that state still belongs to.
+  const residentsStateFor = useRef<{ property: string; rows: number } | null>(null)
   const [, setRefreshTicker] = useState(0)
   // Per-modal target + form state — one slot per RPC, matches B214 pattern
   const [targetAdd, setTargetAdd] = useState(false)
@@ -713,6 +733,24 @@ export default function ManagerPortal() {
   async function switchProperty(name: string) {
     const prop = allProperties.find(p => p.name === name)
     if (prop) {
+      // 🔴 CLEAR BEFORE THE FETCH, NOT WHEN IT LANDS (2026-12-06).
+      // Everything resident-shaped on this page derives from these two
+      // arrays: the list, "N Active residents", "N Need approval", and
+      // the Residents tab badge (which reads pendingResidents.length
+      // directly). Leaving them populated across a switch means the new
+      // property's header sits above the old property's rows and counts
+      // for as long as the fetch is in flight — and indefinitely if that
+      // fetch errors, since the error path preserves prior state by
+      // design. Clearing here is what makes "don't show another
+      // property's rows under this header" true on the error path too.
+      //
+      // The tag goes to null in the same breath: state now holds no
+      // property's rows, so the suspicious-empty branch has nothing to
+      // mistake for evidence. Belt and brace with the clears above —
+      // either alone would do, and the pair cannot disagree.
+      setResidents([]); setPendingResidents([])
+      residentsStateFor.current = null
+      setResidentsFetchState({ status: 'idle', at: Date.now() })
       setManager(prop); fetchAll(prop.name)
       // AP-VIEWING (2026-07-24): clear stale plate-lookup state on
       // property switch. Without this a manager sees a lookup result
@@ -1894,10 +1932,26 @@ export default function ManagerPortal() {
   // Reveal shape:
   //   • Destructure {data, error}. On error: preserve prior state,
   //     log with tag, set fetchState to 'error'.
-  //   • On empty: if prior state HAD rows, treat as suspicious
-  //     ('unexpectedly_empty' — likely RLS/scope drift); preserve
-  //     prior state; log; set fetchState. If prior state was also
-  //     empty, accept as genuinely empty and pass through.
+  //   • On empty: if prior state HAD rows FOR THIS SAME PROPERTY, treat
+  //     as suspicious ('unexpectedly_empty' — likely RLS/scope drift);
+  //     preserve prior state; log; set fetchState. Otherwise accept as
+  //     genuinely empty and pass through.
+  //
+  // 🔴 2026-12-06 — "FOR THIS SAME PROPERTY" is the whole correction.
+  // The branch used to ask only "were there rows a moment ago," which on
+  // a property SWITCH is a fact about a different property. Switching
+  // from Alden (277 residents) to McClendon (visitor-only, genuinely 0)
+  // therefore fired the red "your account may have been deactivated"
+  // banner AND kept Alden's 277 rows on screen under McClendon's header —
+  // including live Approve/Decline buttons for another property's
+  // residents. Prior rows tell you something when the scope is the same
+  // and nothing at all when it isn't.
+  //
+  // What did NOT change: empty-with-no-error is still suspicious on a
+  // same-property refetch. RLS denials return {data: [], error: null},
+  // so a scope drift or a deactivated user_roles row presents as zero
+  // rows with no error — the signature this branch exists to catch. The
+  // fix narrows WHEN that inference is valid; it does not retire it.
   //   • Always console.info the row count on every call. When
   //     someone reports "blank," the console tells you instantly
   //     whether the query returned nothing or the render dropped it.
@@ -1932,26 +1986,35 @@ export default function ManagerPortal() {
     }
     const all = data ?? []
     console.info('[Manager fetchResidents] result', { property, count: all.length })
-    // "Unexpectedly empty" branch — closure-reads current state at fetch-call
-    // time. React closures snapshot at render, so this sees the state as it
-    // was when refreshCrmData was invoked (which is what we want — before
-    // any of the parallel Promise.all fetches mutate state).
-    const hadRowsInState = pendingResidents.length + residents.length > 0
-    if (all.length === 0 && hadRowsInState) {
-      console.warn('[Manager fetchResidents] zero rows where rows existed in state', {
+    // "Unexpectedly empty" branch. The tag is read, NOT `residents.length`
+    // — see the residentsStateFor declaration for why the state length is
+    // the wrong question here.
+    //
+    // Property comparison is lower+trim because the query matches with
+    // .ilike(), which is case-insensitive; comparing raw would call a
+    // same-property refetch a switch on nothing but capitalisation.
+    // The decision itself lives in app/lib/residents-read-state.ts so a
+    // gate can EXECUTE it against a truth table rather than read this
+    // condition and agree with it. npm run verify:residentsread
+    const tag = residentsStateFor.current
+    if (classifyResidentsRead(tag, property, all.length) === 'unexpectedly_empty') {
+      console.warn('[Manager fetchResidents] zero rows where rows existed for THIS property', {
         property,
-        prev_pending: pendingResidents.length,
-        prev_active: residents.length,
+        prev_rows: tag?.rows,
       })
       setResidentsFetchState({ status: 'unexpectedly_empty', at: Date.now() })
       // Prior state PRESERVED — do NOT blank the manager's last-known view
       // on a suspicious empty. This is the load-bearing line: blanking
       // destroys the only evidence the manager has about what USED to be
-      // visible.
+      // visible. The tag is left alone too: state still describes the
+      // property it described before this call.
       return { ok: false, reason: 'unexpectedly_empty' }
     }
     setPendingResidents(all.filter(r => r.status === 'pending'))
     setResidents(all.filter(r => r.status !== 'pending'))
+    // Tag written in the SAME block that writes the state it describes.
+    // Separating the two is how the tag starts lying.
+    residentsStateFor.current = { property, rows: all.length }
     setResidentsFetchState({ status: 'ok', at: Date.now() })
     return { ok: true }
   }
@@ -5129,8 +5192,22 @@ export default function ManagerPortal() {
               aria-label="Dismiss">×</button>
           </div>
         )}
+        {/* 🔴 key={manager.id} (2026-12-06) — same class and same fix as
+            the four mounts keyed on 2026-10-15, and missed by the sweep
+            because verify:remountkeys could not see this mount at all
+            (its detector scanned 500 chars for the opening tag's end;
+            this tag runs 1,200). switchProperty() calls setManager(prop)
+            in place, so without a key this component is REUSED across
+            properties and keeps its own selectedEmail, filter, search and
+            subTab. selectedEmail is seeded `crmResidents[0]?.email` once,
+            at first mount — so after a switch the detail panel held a
+            resident of the PREVIOUS property, with working Approve /
+            Decline buttons, under the new property's header. The handlers
+            take the resident object, not the property, so those buttons
+            were live rather than merely misleading. */}
         {activeTab === 'residents' && PM_CRM_ENABLED && manager && (
           <PmResidentCrm
+            key={manager.id}
             crmResidents={buildCrmResidents({
               residents,
               pendingResidents,
