@@ -76,6 +76,78 @@ function useStateInits(src: string): string[] {
   return out
 }
 
+/**
+ * The opening JSX tag starting at `start` (the index of its `<`), or
+ * null if it does not close.
+ *
+ * 🔴 WHY THIS IS NOT A REGEX (2026-12-06). It used to be
+ * `<Comp\b([\s\S]{0,500}?)(?:/>|>)`, and that regex has two independent
+ * faults which together hid a real defect for seven weeks:
+ *
+ *   1. The first `>` after the tag name is usually NOT the end of the
+ *      tag. It is the `>` in an arrow function — `onClick={(id) => …}`.
+ *      So the "tag body" the regex measured was a fragment ending in the
+ *      middle of a prop, and `key=` could sit outside it.
+ *   2. The 500-character window silently gave up. `<PmResidentCrm` in
+ *      app/manager/page.tsx runs 1,200 characters before its first `>`,
+ *      so the regex matched NOTHING, the loop body never ran, and the
+ *      mount was reported as "not mounted here" — indistinguishable
+ *      from a component that genuinely is not there. The gate printed
+ *      green while an unkeyed, prop-seeded mount sat in a
+ *      subject-switching file. That is the Dec 6 stale-residents bug.
+ *
+ * Brace depth is tracked because every JSX prop value that could
+ * contain `>` is inside `{…}`. Strings are skipped at any depth so a
+ * literal brace or angle bracket in copy cannot move the depth count.
+ * No window: the scan ends where the tag ends.
+ */
+function openingTag(src: string, start: number): string | null {
+  let depth = 0
+  for (let i = start + 1; i < src.length; i++) {
+    const c = src[i]
+    // 🔴 COMMENTS FIRST, BEFORE STRINGS. A line comment inside a tag
+    // can hold an apostrophe — this very file's subject mount contains
+    // "someone's laptop" — and treating that as a string literal runs
+    // the scanner to the next unrelated quote hundreds of lines away.
+    // That is not hypothetical: it is why the first version of this
+    // scanner still could not parse <PmResidentCrm>.
+    if (c === '/' && src[i + 1] === '/') {
+      i = src.indexOf('\n', i)
+      if (i === -1) return null
+      continue
+    }
+    if (c === '/' && src[i + 1] === '*') {
+      const end = src.indexOf('*/', i + 2)
+      if (end === -1) return null
+      i = end + 1
+      continue
+    }
+    if (c === '"' || c === "'" || c === '`') {
+      for (i++; i < src.length && src[i] !== c; i++) if (src[i] === '\\') i++
+      continue
+    }
+    if (c === '{') { depth++; continue }
+    if (c === '}') { depth--; continue }
+    // A `<` at depth 0 before any `>` means we were never in a tag
+    // (e.g. a stray comparison); refuse rather than run past it.
+    if (depth === 0 && c === '<') return null
+    if (depth === 0 && c === '>') return src.slice(start, i + 1)
+  }
+  return null
+}
+
+/**
+ * Block comments removed, line comments left alone.
+ *
+ * A mount's own explanatory comment quotes the thing being asserted —
+ * this file's subject matter is literally `key={…}` — so a comment
+ * sitting above a tag can satisfy a check about the tag. Line comments
+ * are kept because stripping them would also eat `https://` inside
+ * string literals, and no line comment in these files opens a JSX tag.
+ * (feedback_source_text_gates_need_word_boundaries.md)
+ */
+const stripBlockComments = (s: string) => s.replace(/\/\*[\s\S]*?\*\//g, '')
+
 /** Prop names from the component's own parameter destructuring. */
 function propNames(src: string): Set<string> {
   const names = new Set<string>()
@@ -108,19 +180,42 @@ const main = () => {
 
   console.log('\n── their mounts in files where the subject changes in place ──')
   let checked = 0
+  // Every seeded component must end up in exactly one of these, and the
+  // two totals must account for all of them.
+  const examined: string[] = []
+  const notMounted: string[] = []
+  // 🔴 The assertion that would have caught the Dec 6 miss: for each
+  // file, the number of `<Comp` occurrences in the text must equal the
+  // number the scanner actually resolved into an opening tag. A detector
+  // that finds the string but cannot parse the tag used to report the
+  // same thing as "this component is not mounted here". Now they differ.
+  const unparsed: string[] = []
+
   for (const [comp, props] of Object.entries(seeded)) {
+    let mountsForComp = 0
     for (const file of SUBJECT_SWITCHING) {
       if (!fs.existsSync(file)) continue
-      const src = fs.readFileSync(file, 'utf8')
-      const re = new RegExp(`<${comp}\\b([\\s\\S]{0,500}?)(?:/>|>)`, 'g')
+      const src = stripBlockComments(fs.readFileSync(file, 'utf8'))
+      const re = new RegExp(`<${comp}\\b`, 'g')
       let m: RegExpExecArray | null
-      let n = 0
+      let rawHits = 0
+      let parsed = 0
       while ((m = re.exec(src)) !== null) {
-        n++
-        checked++
-        const hasKey = /\bkey=/.test(m[1])
+        rawHits++
+        const tag = openingTag(src, m.index)
         const line = src.slice(0, m.index).split('\n').length
         const where = `${path.basename(file)}:${line}`
+        if (tag === null) {
+          // Do NOT fall through to a key check — there is no tag body to
+          // test, so any verdict here would be invented.
+          chk(`${comp} @ ${where}`.padEnd(58) + '🔴 UNPARSED TAG', false,
+            'the scanner found the mount but could not find the end of its opening tag — fix the scanner; a verdict here would be guessed')
+          continue
+        }
+        parsed++
+        mountsForComp++
+        checked++
+        const hasKey = /\bkey=/.test(tag)
         if (hasKey) {
           chk(`${comp} @ ${where}`.padEnd(58) + 'key present', true, `seeds ${props.join(', ')}`)
         } else if (ALLOW[comp]) {
@@ -130,10 +225,38 @@ const main = () => {
             `seeds ${props.join(', ')} from props and is mounted where the subject changes in place. Add key={<subject>.id}, or add an ALLOW entry saying why it is safe.`)
         }
       }
-      if (n === 0) { /* not mounted here */ }
+      if (rawHits !== parsed) unparsed.push(`${comp} @ ${path.basename(file)} (${rawHits} found, ${parsed} parsed)`)
     }
+    if (mountsForComp > 0) examined.push(`${comp} (${mountsForComp})`)
+    else notMounted.push(comp)
   }
-  chk('every prop-seeded component in those files was examined', checked > 0, `${checked} mount(s)`)
+
+  // ── Resolution, printed rather than assumed ───────────────────────
+  // Replaces `checked > 0`, which was satisfied by ANY mount anywhere
+  // and so stayed green while one specific mount went unexamined.
+  console.log('\n── resolution: every prop-seeded component accounted for ──')
+  console.log(`   examined   (${examined.length}): ${examined.join(', ') || '—'}`)
+  console.log(`   not mounted in a subject-switching file (${notMounted.length}): ${notMounted.join(', ') || '—'}`)
+  const seededCount = Object.keys(seeded).length
+  chk('every prop-seeded component resolved to examined or not-mounted',
+    examined.length + notMounted.length === seededCount,
+    `${examined.length} + ${notMounted.length} = ${seededCount}`)
+  chk('every textual mount was parsed into an opening tag', unparsed.length === 0,
+    unparsed.length === 0
+      ? `${checked} mount(s) examined across ${examined.length} component(s)`
+      : `UNPARSED: ${unparsed.join('; ')}`)
+
+  // 🔴 A component moving from `examined` to `not mounted` is how this
+  // gate went blind. Name the ones that MUST be examined, so a detector
+  // regression fails loudly instead of reclassifying them in silence.
+  const MUST_BE_EXAMINED = ['PmResidentCrm', 'AuthorizedPlatesManager', 'PhysicalPassSwitches']
+  for (const comp of MUST_BE_EXAMINED) {
+    chk(`${comp} is examined, not silently unmounted`.padEnd(58),
+      examined.some(e => e.startsWith(comp + ' ')),
+      examined.some(e => e.startsWith(comp + ' '))
+        ? 'ok'
+        : '🔴 the detector no longer sees this mount — the Dec 6 blind spot, restored')
+  }
 
   // 🔴 The three fixed on 2026-10-15, asserted by name. The generic rule
   // above would also catch them, but naming them means a future
@@ -149,11 +272,28 @@ const main = () => {
     // defect, read-only, which makes a wrong value harder to disbelieve.
     ['app/manager/page.tsx', 'PhysicalPassSwitches', 'manager.id'],
   ]
+  // Uses the same scanner as above rather than its own windowed regex.
+  // The old form looked for the key within 400 characters of the tag
+  // name, which is a different question from "this mount carries the
+  // key" — it would answer yes to a key on a NESTED element and no to a
+  // key moved below a long prop. Same fault class as the detector bug
+  // fixed in this commit, so it does not survive in this file either.
   for (const [file, comp, keyExpr] of named) {
-    const src = fs.readFileSync(file, 'utf8')
-    const re = new RegExp(`<${comp}\\b[\\s\\S]{0,400}?key=\\{${keyExpr.replace('.', '\\.')}\\}`)
-    chk(`${comp} @ ${path.basename(file)} still keyed on ${keyExpr}`, re.test(src),
-      re.test(src) ? 'ok' : `🔴 the key is gone — this is the Northgate bug, restored`)
+    const src = stripBlockComments(fs.readFileSync(file, 'utf8'))
+    const want = `key={${keyExpr}}`
+    const hits: boolean[] = []
+    const re = new RegExp(`<${comp}\\b`, 'g')
+    let m: RegExpExecArray | null
+    while ((m = re.exec(src)) !== null) {
+      const tag = openingTag(src, m.index)
+      if (tag !== null) hits.push(tag.includes(want))
+    }
+    chk(`${comp} @ ${path.basename(file)} still keyed on ${keyExpr}`,
+      hits.length > 0 && hits.some(Boolean),
+      hits.length === 0
+        ? '🔴 no parseable mount found at all — scanner or mount removed'
+        : hits.some(Boolean) ? `ok (${hits.filter(Boolean).length}/${hits.length} mount(s))`
+        : '🔴 the key is gone — this is the Northgate bug, restored')
   }
 
   console.log(`\n${fails === 0 ? '✅ all green (static — see the header for what this cannot prove)' : `❌ ${fails} failed`}`)
