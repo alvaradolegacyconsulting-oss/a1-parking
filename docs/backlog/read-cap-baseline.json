@@ -1,7 +1,7 @@
 {
-  "recorded_at": "2026-12-08T17:43:25.555Z",
+  "recorded_at": "2026-12-08T17:45:41.606Z",
   "note": "Known reads that cannot confirm completeness. MUST ONLY SHRINK. Not permission — an inventory of debt.",
-  "count": 21,
+  "count": 18,
   "sites": [
     {
       "key": "app/admin/page.tsx|residents|is_active|0",
@@ -102,27 +102,6 @@
         "is_active"
       ],
       "kind": "unbounded"
-    },
-    {
-      "key": "app/lib/tow-log-writes.ts|vehicle_removals||1",
-      "where": "app/lib/tow-log-writes.ts:850",
-      "table": "vehicle_removals",
-      "cols": [],
-      "kind": "near-ceiling-limit"
-    },
-    {
-      "key": "app/lib/tow-log-writes.ts|vehicle_removals||2",
-      "where": "app/lib/tow-log-writes.ts:857",
-      "table": "vehicle_removals",
-      "cols": [],
-      "kind": "near-ceiling-limit"
-    },
-    {
-      "key": "app/lib/tow-log-writes.ts|vehicle_removals||3",
-      "where": "app/lib/tow-log-writes.ts:869",
-      "table": "vehicle_removals",
-      "cols": [],
-      "kind": "near-ceiling-limit"
     },
     {
       "key": "app/manager/mobile/page.tsx|residents|property,status|0",

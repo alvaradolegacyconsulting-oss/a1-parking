@@ -118,6 +118,8 @@ export default function TowLogTab() {
   const [recordedByOptions, setRecordedByOptions] = useState<string[]>([])
   const [operatorOptions, setOperatorOptions] = useState<OperatorOption[]>([])
   const [propertyOptions, setPropertyOptions] = useState<string[]>([])
+  /** One of the filter option scans could not be confirmed complete. */
+  const [optionsIncomplete, setOptionsIncomplete] = useState(false)
   const [role, setRole] = useState<string>('')
   // "Has this property ever recorded anything" — distinguishes the
   // feature-is-new empty state from the nothing-in-this-window one.
@@ -192,9 +194,14 @@ export default function TowLogTab() {
         }),
       ])
       if (cancelled) return
-      setRecordedByOptions(by)
-      setOperatorOptions(ops)
-      setPropertyOptions(props)
+      setRecordedByOptions(by.options)
+      setOperatorOptions(ops.options)
+      setPropertyOptions(props.options)
+      // 🔴 AN OPTION MISSING FROM A FILTER IS INVISIBLE BY NATURE. If a
+      // scan could not be confirmed complete, the dropdown is short and
+      // nothing on screen would say so — the operator would conclude
+      // the log holds no rows for a property that simply has no option.
+      setOptionsIncomplete(by.incomplete || ops.incomplete || props.incomplete)
       setRole(String(roleResult.data ?? ''))
       setEverCount(ever.total)
     })()
@@ -369,6 +376,12 @@ export default function TowLogTab() {
           width. Not a responsive pass — just not making it worse. */}
       {searchResults === null && (
         <div style={{ background: C.panel, border: `1px solid ${C.border}`, borderRadius: '10px', padding: '12px', marginBottom: '12px' }}>
+          {optionsIncomplete && (
+            <p style={{ color: '#d08770', fontSize: '11.5px', margin: '0 0 10px', lineHeight: 1.5 }}>
+              The filter lists could not be built in full, so an option may be missing.
+              A property or person absent from these dropdowns is not proof the log holds nothing for them — use search instead.
+            </p>
+          )}
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginBottom: '10px' }}>
             {RANGE_PRESETS.map(preset => (
               <button

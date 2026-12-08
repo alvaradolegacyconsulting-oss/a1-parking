@@ -64,6 +64,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { TOW_REASONS, OTHER_NOTE_MIN_LENGTH, type TowReason } from './tow-reasons'
 import { normalizePlate } from './plate'
+import { pageAll } from './paged-read'
 
 // ════════════════════════════════════════════════════════════════════
 // Constants
@@ -836,27 +837,67 @@ export async function listVehicleRemovals(
 // option that always returns zero rows is worse than no option.
 //
 // ⚠ PostgREST has no DISTINCT. These fetch a single column and dedupe
-// client-side, bounded by OPTION_SCAN_LIMIT. That is a scan of one
-// narrow column, not of the table — but it is still a bound, and past
-// it an option could go missing from the dropdown while its rows stay
-// in the log. If this table ever gets big enough for that, the fix is a
-// DEFINER RPC returning the distinct sets, not a bigger limit.
+// client-side. The comment here used to end "if this table ever gets
+// big enough, the fix is a DEFINER RPC returning the distinct sets, not
+// a bigger limit" — which is still the right answer at scale, and is a
+// DB change, so it is out of scope for the 2026-12-08 ruling.
+//
+// 🔴 WHAT WAS ACTUALLY WRONG: the bound was OPTION_SCAN_LIMIT = 1000,
+// which is EXACTLY PostgREST's own ceiling. A limit at the cap cannot
+// fail loudly — it returns 1,000 rows and no error whether there are
+// 1,000 or 40,000 — so the dropdown would simply stop listing options
+// whose rows sit past the cut while those rows stayed in the log and
+// stayed filterable by nothing. It was also invisible to the first
+// version of verify:readcap, which matched digits and could not see a
+// named constant.
+//
+// These now page to exhaustion and SAY SO when they cannot confirm they
+// read everything, so a short read shows as "some options may be
+// missing" rather than as a shorter list. vehicle_removals is 9 rows
+// today, so this is one request; the RPC remains the answer if it ever
+// grows enough for the page count to matter.
 // ════════════════════════════════════════════════════════════════════
 
-const OPTION_SCAN_LIMIT = 1000
+/** Rows per page — well under the ceiling, so a full page is never ambiguous. */
+const OPTION_PAGE = 500
 
-export async function listRecordedByOptions(supabase: SupabaseClient): Promise<string[]> {
-  const { data, error } = await supabase
-    .from('vehicle_removals').select('recorded_by_email').limit(OPTION_SCAN_LIMIT)
-  if (error) { console.error('[tow-log] listRecordedByOptions failed', error); return [] }
-  return Array.from(new Set((data ?? []).map(r => r.recorded_by_email as string).filter(Boolean))).sort()
+export interface OptionList<T> {
+  options: T[]
+  /** The option set could not be confirmed complete. */
+  incomplete: boolean
 }
 
-export async function listPropertyOptions(supabase: SupabaseClient): Promise<string[]> {
-  const { data, error } = await supabase
-    .from('vehicle_removals').select('property').limit(OPTION_SCAN_LIMIT)
-  if (error) { console.error('[tow-log] listPropertyOptions failed', error); return [] }
-  return Array.from(new Set((data ?? []).map(r => r.property as string).filter(Boolean))).sort()
+/** One narrow column of vehicle_removals, every row of it. */
+async function scanColumn<T>(
+  supabase: SupabaseClient, column: string, label: string,
+): Promise<{ rows: Array<Record<string, T>>; incomplete: boolean }> {
+  const read = await pageAll<Record<string, T>>((from, to) =>
+    supabase.from('vehicle_removals')
+      .select(column, { count: 'exact' })
+      .range(from, to) as never, OPTION_PAGE)
+  if (read.error || read.incomplete) {
+    console.error(`[tow-log] ${label} scan not complete`, {
+      rows: read.rows.length, expected: read.expected, error: read.error,
+    })
+    return { rows: read.rows, incomplete: true }
+  }
+  return { rows: read.rows, incomplete: false }
+}
+
+export async function listRecordedByOptions(supabase: SupabaseClient): Promise<OptionList<string>> {
+  const { rows, incomplete } = await scanColumn<string>(supabase, 'recorded_by_email', 'listRecordedByOptions')
+  return {
+    options: Array.from(new Set(rows.map(r => r.recorded_by_email).filter(Boolean))).sort(),
+    incomplete,
+  }
+}
+
+export async function listPropertyOptions(supabase: SupabaseClient): Promise<OptionList<string>> {
+  const { rows, incomplete } = await scanColumn<string>(supabase, 'property', 'listPropertyOptions')
+  return {
+    options: Array.from(new Set(rows.map(r => r.property).filter(Boolean))).sort(),
+    incomplete,
+  }
 }
 
 export type OperatorOption = { id: number | 'none'; label: string }
@@ -864,13 +905,11 @@ export type OperatorOption = { id: number | 'none'; label: string }
 // Operators that APPEAR IN THE LOG, labelled with their CURRENT name.
 // Inactive operators are included when they have rows: deactivation
 // removes an operator from the create picker, not from history.
-export async function listOperatorOptions(supabase: SupabaseClient): Promise<OperatorOption[]> {
-  const { data, error } = await supabase
-    .from('vehicle_removals').select('tow_operator_id').limit(OPTION_SCAN_LIMIT)
-  if (error) { console.error('[tow-log] listOperatorOptions failed', error); return [] }
-
-  const rows = data ?? []
-  const ids = Array.from(new Set(rows.map(r => r.tow_operator_id as number | null).filter((v): v is number => typeof v === 'number')))
+export async function listOperatorOptions(supabase: SupabaseClient): Promise<OptionList<OperatorOption>> {
+  const scan = await scanColumn<number | null>(supabase, 'tow_operator_id', 'listOperatorOptions')
+  let incomplete = scan.incomplete
+  const rows = scan.rows
+  const ids = Array.from(new Set(rows.map(r => r.tow_operator_id).filter((v): v is number => typeof v === 'number')))
   const hasNullId = rows.some(r => r.tow_operator_id === null)
 
   let options: OperatorOption[] = []
@@ -878,12 +917,24 @@ export async function listOperatorOptions(supabase: SupabaseClient): Promise<Ope
     // Current names, not the snapshots — see the filter note above.
     const { data: ops, error: opErr } = await supabase
       .from('tow_operators').select('id, name').in('id', ids)
-    if (opErr) console.error('[tow-log] operator name lookup failed', opErr)
+    if (opErr) {
+      // Was logged and then ignored, which drops every operator from
+      // the dropdown while the log keeps their rows — the same silent
+      // omission the page fix above is for, one lookup further on.
+      console.error('[tow-log] operator name lookup failed', opErr)
+      incomplete = true
+    }
     options = (ops ?? []).map(o => ({ id: Number(o.id), label: String(o.name) }))
       .sort((a, b) => a.label.localeCompare(b.label))
+    // An id in the log with no matching tow_operators row is a missing
+    // option too, not a clean result.
+    if (!opErr && (ops ?? []).length !== ids.length) {
+      console.error('[tow-log] operator names resolved', (ops ?? []).length, 'of', ids.length, 'ids in the log')
+      incomplete = true
+    }
   }
   if (hasNullId) options.push({ id: 'none', label: 'Operator removed' })
-  return options
+  return { options, incomplete }
 }
 
 // ⚠ INDEX NOTE. vehicle_removals_plate_lookup is on
