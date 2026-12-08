@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { createSupabaseServerClient } from '../../../lib/server-auth'
 import { createSupabaseServiceClient } from '../../../lib/supabase-admin'
 import { mayToggle, setUserActive, type RoleRow } from '../../../lib/user-active'
+import { escapeIlikeValue } from '../../../lib/supabase-query-escape'
 
 // ════════════════════════════════════════════════════════════════════
 // Per-user activate / deactivate
@@ -48,14 +49,66 @@ export async function POST(req: NextRequest) {
   if (authErr || !user?.email) return BAD(401, 'unauthenticated', 'Please sign in again.')
 
   const db = createSupabaseServiceClient()
-  const { data: roleRows, error: roleErr } = await db
-    .from('user_roles').select('email, role, company, is_active')
-  if (roleErr) {
-    console.error('[user-active] user_roles read:', roleErr)
-    return BAD(500, 'lookup_failed', 'Something went wrong. Nothing was changed.')
-  }
   const norm = (v: unknown) => String(v ?? '').trim().toLowerCase()
-  const rows = (roleRows ?? []) as RoleRow[]
+
+  // 🔴 TWO ADDRESSES, NOT THE WHOLE TABLE (2026-12-07). This was
+  // `.from('user_roles').select('email, role, company, is_active')` with
+  // no filter, and both the caller lookup and the target lookup ran over
+  // the result. PostgREST caps an unfiltered select at 1,000 rows and
+  // user_roles is 1,347, so 347 addresses were invisible with no error
+  // raised. Truncation is in PHYSICAL order, so the invisible ones are
+  // the most recently created — which means:
+  //
+  //   • every NEW manager or driver A1 adds from now on lands outside
+  //     the window, so the CALLER lookup would refuse them
+  //     `no_active_role` — refusing staff, not just residents
+  //   • a target among those 347 reads as `user_not_found` for a user
+  //     who plainly exists
+  //   • the 409 ambiguity guard below could not see a duplicate outside
+  //     the window, so a protection that reads as absolute was partial
+  //
+  // All 47 staff rows happen to sit inside the window TODAY, which is
+  // the only reason no admin was locked out. That is luck about physical
+  // position, not a property of the system. Same root cause as the
+  // Orleans claim incident (186672c).
+  //
+  // 🔴 ONE ESCAPED, CASE-INSENSITIVE, COUNT-ASSERTED READ PER ADDRESS —
+  // NOT .in(). .in() is exact-match, where the replaced code compared
+  // with norm() in Node and so tolerated stored case. 0 of 1,347 rows
+  // are non-lowercase today, but this table has had a lowercasing gap
+  // before (B147), and an .in() that silently stops matching would
+  // present as `no_active_role` for a real admin — the same
+  // indistinguishable refusal this commit exists to remove. ILIKE keeps
+  // the old tolerance; escapeIlikeValue keeps `_` from turning an
+  // address into a pattern.
+  async function roleFor(address: string): Promise<RoleRow[] | null> {
+    const { data, error, count } = await db
+      .from('user_roles')
+      .select('email, role, company, is_active', { count: 'exact' })
+      .ilike('email', escapeIlikeValue(address))
+    if (error) {
+      console.error('[user-active] user_roles read:', error)
+      return null
+    }
+    // A short read is not an answer: refuse rather than let the lookups
+    // below conclude "no active role" or "user not found" from part of
+    // the table. Those refusals are indistinguishable from the real thing.
+    if (count === null || (data ?? []).length !== count) {
+      console.error('[user-active] user_roles read TRUNCATED —', data?.length, 'of', count)
+      return null
+    }
+    return (data ?? []) as RoleRow[]
+  }
+
+  const callerRows = await roleFor(norm(user.email))
+  if (callerRows === null) return BAD(500, 'lookup_failed', 'Something went wrong. Nothing was changed.')
+  const sameAddress = norm(user.email) === targetEmail
+  const targetRows = sameAddress ? callerRows : await roleFor(targetEmail)
+  if (targetRows === null) return BAD(500, 'lookup_failed', 'Something went wrong. Nothing was changed.')
+  // Both reads return EVERY row for their address, so the 409 ambiguity
+  // guard below sees a duplicate it would previously have missed when
+  // the second row sat outside the 1,000-row window.
+  const rows: RoleRow[] = sameAddress ? callerRows : [...callerRows, ...targetRows]
   const caller = rows.find(r => norm(r.email) === norm(user.email) && r.is_active === true)
   if (!caller) return BAD(403, 'no_active_role', 'Your account does not have an active role.')
   if (caller.role !== 'admin' && caller.role !== 'company_admin') {

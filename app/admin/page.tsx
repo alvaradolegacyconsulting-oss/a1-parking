@@ -502,9 +502,45 @@ export default function AdminPortal() {
     }
   }
 
+  // 🔴 PAGED, AND THE PAGING IS COUNT-ASSERTED (2026-12-07). This was
+  // one `.select('*').order('email')`, and PostgREST caps a request at
+  // 1,000 rows: user_roles is 1,347, so this list silently showed 1,000
+  // and omitted 347 users — ordered by email, so it stopped partway
+  // through the alphabet with no indication there was more. An admin
+  // searching for a user past that point would conclude they do not
+  // exist. Same root cause as the Orleans claim incident (186672c).
+  //
+  // On a short read the list is NOT replaced: a partial user list looks
+  // exactly like a complete one, so showing it is worse than keeping
+  // what was there and saying so.
   async function fetchUsers() {
-    const { data } = await supabase.from('user_roles').select('*').order('email')
-    setUsers(data || [])
+    const { count, error: cErr } = await supabase
+      .from('user_roles').select('*', { count: 'exact', head: true })
+    if (cErr || count === null) {
+      console.error('[admin fetchUsers] count failed:', cErr)
+      setUserMsg('The user list could not be loaded. Nothing below is reliable — refresh.')
+      return
+    }
+    const PAGE = 500
+    const all: Record<string, unknown>[] = []
+    for (let from = 0; from < count; from += PAGE) {
+      const { data, error } = await supabase
+        .from('user_roles').select('*').order('email')
+        .range(from, from + PAGE - 1)
+      if (error) {
+        console.error('[admin fetchUsers] page failed:', { from, error })
+        setUserMsg('The user list could not be loaded in full. Nothing below is reliable — refresh.')
+        return
+      }
+      all.push(...(data ?? []))
+      if ((data ?? []).length === 0) break
+    }
+    if (all.length !== count) {
+      console.error('[admin fetchUsers] INCOMPLETE —', all.length, 'of', count)
+      setUserMsg(`The user list is incomplete (${all.length} of ${count}). Refresh — do not rely on a search coming back empty.`)
+      return
+    }
+    setUsers(all)
   }
 
   async function addUser() {

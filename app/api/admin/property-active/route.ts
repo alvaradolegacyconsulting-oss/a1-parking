@@ -4,6 +4,7 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { createSupabaseServerClient } from '../../../lib/server-auth'
 import { createSupabaseServiceClient } from '../../../lib/supabase-admin'
 import { setUserActive, type RoleRow } from '../../../lib/user-active'
+import { escapeIlikeValue } from '../../../lib/supabase-query-escape'
 
 // ════════════════════════════════════════════════════════════════════
 // Property deactivate / reactivate cascade
@@ -94,14 +95,66 @@ async function prepare(
   if (authErr || !user?.email) return { ok: false, status: 401, code: 'unauthenticated', message: 'Please sign in again.' }
 
   const db = createSupabaseServiceClient()
-  const { data: roleRows, error: roleErr } = await db
-    .from('user_roles')
-    .select('email, role, company, property, is_active, cascade_deactivated_by_property')
-  if (roleErr) {
-    console.error('[property-active] user_roles read:', roleErr)
-    return { ok: false, status: 500, code: 'lookup_failed', message: 'Something went wrong. Nothing was changed.' }
+
+  // 🔴 THE CALLER'S OWN ADDRESS, NOT THE WHOLE TABLE (2026-12-07). This
+  // read had no filter, and PostgREST caps an unfiltered select at 1,000
+  // rows against a user_roles of 1,347 — so 347 addresses were invisible
+  // with no error raised. Truncation is in PHYSICAL order, so the
+  // invisible ones are the most recently created: every NEW manager or
+  // driver A1 adds would land outside the window and this lookup would
+  // refuse them `no_active_role`. All 47 staff rows sit inside the
+  // window today, which is luck about physical position, not a property
+  // of the system. Same root cause as the Orleans claim incident
+  // (186672c).
+  //
+  // 🔴 TWO READS, BECAUSE `rows` SERVES TWO PURPOSES. It resolves the
+  // CALLER, and further down it derives `assigned` — every staff member
+  // holding this property, which drives the whole cascade plan.
+  // Narrowing this to the caller alone would silently reduce that plan
+  // to one person and stop property deactivation from cascading. So:
+  // the caller by address, and the staff population by ROLE.
+  //
+  // Narrowing by role is the right bound here: `assigned` only ever
+  // considers STAFF_ROLES, residents are irrelevant to it, and staff is
+  // 47 rows against a table of 1,347. The read no longer grows with the
+  // resident count, which is what breached the cap.
+  type FullRoleRow = RoleRow & {
+    property: string[] | null
+    cascade_deactivated_by_property: number | null
   }
-  const rows = (roleRows ?? []) as (RoleRow & { property: string[] | null; cascade_deactivated_by_property: number | null })[]
+  const COLS = 'email, role, company, property, is_active, cascade_deactivated_by_property'
+
+  // ILIKE + escapeIlikeValue rather than .eq(): the replaced code
+  // compared with norm() in Node and tolerated stored case, and `_` in
+  // an address must not become a pattern.
+  const callerRead = await db
+    .from('user_roles').select(COLS, { count: 'exact' })
+    .ilike('email', escapeIlikeValue(norm(user.email)))
+  const staffRead = await db
+    .from('user_roles').select(COLS, { count: 'exact' })
+    .in('role', STAFF_ROLES as readonly string[] as string[])
+
+  for (const [label, r] of [['caller', callerRead], ['staff', staffRead]] as const) {
+    if (r.error) {
+      console.error(`[property-active] user_roles ${label} read:`, r.error)
+      return { ok: false, status: 500, code: 'lookup_failed', message: 'Something went wrong. Nothing was changed.' }
+    }
+    // A short read is not an answer. For the caller it would report
+    // `no_active_role`, indistinguishable from the real refusal; for the
+    // staff read it would silently shrink the cascade plan, which is
+    // worse — people would keep access the operator was told they lost.
+    if (r.count === null || (r.data ?? []).length !== r.count) {
+      console.error(`[property-active] user_roles ${label} read TRUNCATED —`, r.data?.length, 'of', r.count)
+      return { ok: false, status: 500, code: 'lookup_failed', message: 'Something went wrong. Nothing was changed.' }
+    }
+  }
+
+  const callerRows = (callerRead.data ?? []) as unknown as FullRoleRow[]
+  const staffRows = (staffRead.data ?? []) as unknown as FullRoleRow[]
+  // Deduplicated by address: a caller who is themselves staff appears in
+  // both reads, and a doubled row would be planned over twice.
+  const seen = new Set(staffRows.map(r => norm(r.email)))
+  const rows: FullRoleRow[] = [...staffRows, ...callerRows.filter(r => !seen.has(norm(r.email)))]
   const caller = rows.find(r => norm(r.email) === norm(user.email) && r.is_active === true)
   if (!caller) return { ok: false, status: 403, code: 'no_active_role', message: 'Your account does not have an active role.' }
   if (caller.role !== 'admin' && caller.role !== 'company_admin') {
