@@ -79,7 +79,8 @@
     "verify:pmpronoenforcement": "tsx --env-file=.env.local scripts/verify-pm-pro-no-enforcement.ts",
     "verify:claimfunnel": "tsx scripts/verify-register-claim-funnel.ts",
     "verify:accountgate": "tsx scripts/verify-account-state-gate.ts",
-    "verify:claimlink": "tsx scripts/verify-claim-link-gate.ts"
+    "verify:claimlink": "tsx scripts/verify-claim-link-gate.ts",
+    "verify:readcap": "tsx scripts/verify-read-cap.ts"
   },
   "dependencies": {
     "@react-email/components": "^1.0.12",
