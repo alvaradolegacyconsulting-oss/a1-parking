@@ -313,16 +313,46 @@ export async function reviewImportBatch(
   // Measured 2026-10-16: 0 of batch 8's 228 addresses hold a role row,
   // so this is inert for the batch in hand — which is the point of
   // adding it before the first load rather than after the first abort.
-  const roleHit = await db.from('user_roles').select('email, role')
-  if (roleHit.error) {
-    return {
-      ...base, parsed,
-      validation: { ran: false, why: `The existing-login check could not be run (${roleHit.error.message}). Nothing can be concluded about whether this file would load.` },
-      canApprove: false, canLoad: false,
+  //
+  // 🔴 ASKED ABOUT THIS BATCH'S ADDRESSES, NOT THE WHOLE TABLE
+  // (2026-12-07). This was `db.from('user_roles').select('email, role')`
+  // with no filter. PostgREST caps an unfiltered select at 1,000 rows
+  // and user_roles had grown to 1,347, so the map was built from 1,000
+  // rows and 347 addresses were INVISIBLE to this check — with no error
+  // to notice. Truncation is in physical order, so the invisible ones
+  // are the most recently created: exactly the addresses a recent batch
+  // loaded. The check that exists to stop a 358-row load aborting on
+  // user_roles_lower_email_uidx would have cleared a file containing
+  // one of them, and the abort it was written to prevent would have
+  // happened at load time instead. Same root cause as the Orleans
+  // claim-route incident (186672c).
+  //
+  // Chunked because PostgREST .in() goes in the URL and a 1,000-address
+  // batch would exceed the request line; 200 keeps it well inside.
+  const wanted = [...new Set(rows.map(r => r.email.trim().toLowerCase()).filter(Boolean))]
+  const roleByEmail = new Map<string, string>()
+  for (let i = 0; i < wanted.length; i += 200) {
+    const chunk = wanted.slice(i, i + 200)
+    const roleHit = await db
+      .from('user_roles').select('email, role', { count: 'exact' }).in('email', chunk)
+    // 🔴 A SHORT READ IS NOT "NO ROLE". Fail the whole review rather
+    // than conclude anything from a partial answer — the same rule the
+    // error branch below already follows, extended to the case where
+    // the transport succeeds but does not return everything it matched.
+    if (roleHit.error || roleHit.count === null || (roleHit.data ?? []).length !== roleHit.count) {
+      const why = roleHit.error
+        ? `The existing-login check could not be run (${roleHit.error.message}). Nothing can be concluded about whether this file would load.`
+        : `The existing-login check returned ${(roleHit.data ?? []).length} of ${roleHit.count} matching rows, so it did not see everything it matched. Nothing can be concluded about whether this file would load.`
+      return {
+        ...base, parsed,
+        validation: { ran: false, why },
+        canApprove: false, canLoad: false,
+      }
+    }
+    for (const r of roleHit.data ?? []) {
+      roleByEmail.set(String(r.email).trim().toLowerCase(), String(r.role))
     }
   }
-  const roleByEmail = new Map(
-    (roleHit.data ?? []).map(r => [String(r.email).trim().toLowerCase(), String(r.role)]))
   for (const r of rows) {
     const held = roleByEmail.get(r.email.trim().toLowerCase())
     if (held) {
