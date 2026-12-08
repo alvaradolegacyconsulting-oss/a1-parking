@@ -1,0 +1,356 @@
+{
+  "recorded_at": "2026-12-08T17:02:35.847Z",
+  "note": "Known reads that cannot confirm completeness. MUST ONLY SHRINK. Not permission — an inventory of debt.",
+  "count": 36,
+  "sites": [
+    {
+      "key": "app/admin/page.tsx|residents|is_active|0",
+      "where": "app/admin/page.tsx:264",
+      "table": "residents",
+      "cols": [
+        "is_active"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/company_admin/page.tsx|residents|property|0",
+      "where": "app/company_admin/page.tsx:712",
+      "table": "residents",
+      "cols": [
+        "property"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/company_admin/page.tsx|vehicles|property,is_active|0",
+      "where": "app/company_admin/page.tsx:937",
+      "table": "vehicles",
+      "cols": [
+        "property",
+        "is_active"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/company_admin/page.tsx|visitor_passes|property,expires_at,is_active|0",
+      "where": "app/company_admin/page.tsx:1041",
+      "table": "visitor_passes",
+      "cols": [
+        "property",
+        "expires_at",
+        "is_active"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/company_admin/page.tsx|user_roles|company,role|0",
+      "where": "app/company_admin/page.tsx:1142",
+      "table": "user_roles",
+      "cols": [
+        "company",
+        "role"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/company_admin/page.tsx|visitor_passes|property,created_at|0",
+      "where": "app/company_admin/page.tsx:1561",
+      "table": "visitor_passes",
+      "cols": [
+        "property",
+        "created_at"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/company_admin/page.tsx|visitor_passes|property,created_at|1",
+      "where": "app/company_admin/page.tsx:4138",
+      "table": "visitor_passes",
+      "cols": [
+        "property",
+        "created_at"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/driver/page.tsx|visitor_passes|property,is_active,created_at|0",
+      "where": "app/driver/page.tsx:713",
+      "table": "visitor_passes",
+      "cols": [
+        "property",
+        "is_active",
+        "created_at"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/lib/dunning-emails.ts|user_roles|role,company|0",
+      "where": "app/lib/dunning-emails.ts:109",
+      "table": "user_roles",
+      "cols": [
+        "role",
+        "company"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/lib/manager-crm-writes.ts|vehicles|unit,property,status|0",
+      "where": "app/lib/manager-crm-writes.ts:375",
+      "table": "vehicles",
+      "cols": [
+        "unit",
+        "property",
+        "status"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/lib/manager-crm-writes.ts|residents|property,is_active|0",
+      "where": "app/lib/manager-crm-writes.ts:984",
+      "table": "residents",
+      "cols": [
+        "property",
+        "is_active"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/lib/prospect-demo.ts|user_roles|company|0",
+      "where": "app/lib/prospect-demo.ts:376",
+      "table": "user_roles",
+      "cols": [
+        "company"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/lib/spaces.ts|spaces|property,is_active|0",
+      "where": "app/lib/spaces.ts:279",
+      "table": "spaces",
+      "cols": [
+        "property",
+        "is_active"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/lib/spaces.ts|spaces|property|0",
+      "where": "app/lib/spaces.ts:353",
+      "table": "spaces",
+      "cols": [
+        "property"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/lib/spaces.ts|residents|property,is_active|0",
+      "where": "app/lib/spaces.ts:595",
+      "table": "residents",
+      "cols": [
+        "property",
+        "is_active"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/lib/tow-log-writes.ts|vehicle_removals||1",
+      "where": "app/lib/tow-log-writes.ts:850",
+      "table": "vehicle_removals",
+      "cols": [],
+      "kind": "near-ceiling-limit"
+    },
+    {
+      "key": "app/lib/tow-log-writes.ts|vehicle_removals||2",
+      "where": "app/lib/tow-log-writes.ts:857",
+      "table": "vehicle_removals",
+      "cols": [],
+      "kind": "near-ceiling-limit"
+    },
+    {
+      "key": "app/lib/tow-log-writes.ts|vehicle_removals||3",
+      "where": "app/lib/tow-log-writes.ts:869",
+      "table": "vehicle_removals",
+      "cols": [],
+      "kind": "near-ceiling-limit"
+    },
+    {
+      "key": "app/manager/mobile/page.tsx|residents|property,status|0",
+      "where": "app/manager/mobile/page.tsx:202",
+      "table": "residents",
+      "cols": [
+        "property",
+        "status"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/manager/mobile/page.tsx|vehicles|property,status|0",
+      "where": "app/manager/mobile/page.tsx:209",
+      "table": "vehicles",
+      "cols": [
+        "property",
+        "status"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/manager/mobile/page.tsx|vehicles|property,unit|0",
+      "where": "app/manager/mobile/page.tsx:395",
+      "table": "vehicles",
+      "cols": [
+        "property",
+        "unit"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/manager/mobile/page.tsx|residents|property,unit|0",
+      "where": "app/manager/mobile/page.tsx:412",
+      "table": "residents",
+      "cols": [
+        "property",
+        "unit"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/manager/page.tsx|spaces|property|0",
+      "where": "app/manager/page.tsx:820",
+      "table": "spaces",
+      "cols": [
+        "property"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/manager/page.tsx|vehicles|property|0",
+      "where": "app/manager/page.tsx:1398",
+      "table": "vehicles",
+      "cols": [
+        "property"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/manager/page.tsx|vehicles|property,status|0",
+      "where": "app/manager/page.tsx:1682",
+      "table": "vehicles",
+      "cols": [
+        "property",
+        "status"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/manager/page.tsx|visitor_passes|property,expires_at,is_active|0",
+      "where": "app/manager/page.tsx:1801",
+      "table": "visitor_passes",
+      "cols": [
+        "property",
+        "expires_at",
+        "is_active"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/manager/page.tsx|visitor_passes|property,created_at|0",
+      "where": "app/manager/page.tsx:1861",
+      "table": "visitor_passes",
+      "cols": [
+        "property",
+        "created_at"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/manager/page.tsx|residents|property|0",
+      "where": "app/manager/page.tsx:1971",
+      "table": "residents",
+      "cols": [
+        "property"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/manager/page.tsx|vehicles|property,status|1",
+      "where": "app/manager/page.tsx:2238",
+      "table": "vehicles",
+      "cols": [
+        "property",
+        "status"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/manager/page.tsx|residents|unit,property,is_active|0",
+      "where": "app/manager/page.tsx:2649",
+      "table": "residents",
+      "cols": [
+        "unit",
+        "property",
+        "is_active"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/manager/page.tsx|vehicles|unit,property,is_active|1",
+      "where": "app/manager/page.tsx:3758",
+      "table": "vehicles",
+      "cols": [
+        "unit",
+        "property",
+        "is_active"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/manager/page.tsx|vehicles|property|1",
+      "where": "app/manager/page.tsx:3944",
+      "table": "vehicles",
+      "cols": [
+        "property"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/resident/page.tsx|visitor_passes|property,created_at|0",
+      "where": "app/resident/page.tsx:241",
+      "table": "visitor_passes",
+      "cols": [
+        "property",
+        "created_at"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/resident/page.tsx|vehicles|unit,property|0",
+      "where": "app/resident/page.tsx:471",
+      "table": "vehicles",
+      "cols": [
+        "unit",
+        "property"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/resident/page.tsx|spaces|property,space_number|0",
+      "where": "app/resident/page.tsx:485",
+      "table": "spaces",
+      "cols": [
+        "property",
+        "space_number"
+      ],
+      "kind": "unbounded"
+    },
+    {
+      "key": "app/resident/page.tsx|visitor_passes|visiting_unit,expires_at|0",
+      "where": "app/resident/page.tsx:599",
+      "table": "visitor_passes",
+      "cols": [
+        "visiting_unit",
+        "expires_at"
+      ],
+      "kind": "unbounded"
+    }
+  ]
+}
