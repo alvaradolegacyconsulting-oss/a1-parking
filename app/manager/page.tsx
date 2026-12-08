@@ -44,6 +44,7 @@ import { FEATURE_FLAGS } from '../lib/feature-flags'
 import { PLATE_STATUS_META, type PlateStatus } from '../lib/plate-status'
 import { escapeIlikeValue } from '../lib/supabase-query-escape'
 import { classifyResidentsRead } from '../lib/residents-read-state'
+import { pageAll } from '../lib/paged-read'
 import { formatTimestamp, formatDate, formatTime } from '../lib/format-time'
 import { buildBulkApproveSummary } from '../lib/bulk-approve-summary'
 import {
@@ -261,8 +262,16 @@ export default function ManagerPortal() {
   // return {data: [], error: null} — they FILTER, they don't ERROR —
   // so "unexpectedly empty" is its own signal, distinct from a query
   // error. See feedback_rls_denials_return_empty_not_error.md.
+  /**
+   * The vehicle list could not be confirmed complete.
+   *
+   * Separate from residentsFetchState because the two tabs fail
+   * independently and a manager acting on the Vehicles tab must not be
+   * reassured by the Residents tab being fine.
+   */
+  const [vehiclesFetchFailed, setVehiclesFetchFailed] = useState(false)
   const [residentsFetchState, setResidentsFetchState] = useState<
-    { status: 'ok' | 'error' | 'unexpectedly_empty' | 'idle'; at: number }
+    { status: 'ok' | 'error' | 'unexpectedly_empty' | 'incomplete' | 'idle'; at: number }
   >({ status: 'idle', at: Date.now() })
   // Last-write-wins race guard (2026-08-01) — bumps on every
   // fetchResidents call; the resolving response only sets state if it
@@ -1395,8 +1404,31 @@ export default function ManagerPortal() {
   }
 
   async function fetchVehicles(property: string) {
-    const { data } = await supabase.from('vehicles').select('*').ilike('property', property).order('unit')
-    const all = data || []
+    // 🔴 THE CLOSEST READ IN THE PORTAL TO THE CEILING. Measured
+    // 2026-12-08: Green Acres holds 661 vehicles against the 1,000-row
+    // limit — 66% of the way there, while A1 is still uploading
+    // properties. It also discarded `error` entirely, so an RLS denial
+    // and an empty property were the same thing, and a truncated read
+    // would have quietly dropped ~340 vehicles into nowhere while
+    // total_vehicles reported the smaller number as fact.
+    const read = await pageAll<Record<string, any>>((from, to) =>
+      supabase.from('vehicles')
+        .select('*', { count: 'exact' })
+        .ilike('property', property)
+        .order('unit')
+        .range(from, to))
+    if (read.error || read.incomplete) {
+      console.error('[Manager fetchVehicles] not complete —', {
+        property, rows: read.rows.length, expected: read.expected, error: read.error,
+      })
+      // Prior state PRESERVED. Showing part of a vehicle list as if it
+      // were all of it is what this commit exists to stop, and blanking
+      // it would read as "this property has no vehicles".
+      setVehiclesFetchFailed(true)
+      return
+    }
+    setVehiclesFetchFailed(false)
+    const all = read.rows
     const pending = all.filter(v => v.status === 'pending')
     const rest = all.filter(v => v.status !== 'pending')
     setPendingVehicles(pending)
@@ -1678,10 +1710,22 @@ export default function ManagerPortal() {
   // approved (count is absolute, not delta; N syncs would be redundant).
   // Billing prompt PM-Only only with the full count.
   async function approveAllPendingProperty() {
-    const { data: pendingAll } = await supabase
-      .from('vehicles').select('id')
-      .ilike('property', manager.name).eq('status', 'pending')
-    const ids = (pendingAll ?? []).map(p => p.id)
+    // 🔴 THIS READ DRIVES WRITES, so a short one does not mis-display,
+    // it under-acts. "Approve all" that approves the first 1,000 and
+    // reports success on all of them is worse than refusing, and the
+    // operator has no way to tell the difference afterwards.
+    const pendingRead = await pageAll<{ id: string }>((from, to) =>
+      supabase.from('vehicles').select('id', { count: 'exact' })
+        .ilike('property', manager.name).eq('status', 'pending')
+        .range(from, to))
+    if (pendingRead.error || pendingRead.incomplete) {
+      console.error('[Manager approveAllPendingProperty] pending list not complete —', {
+        rows: pendingRead.rows.length, expected: pendingRead.expected, error: pendingRead.error,
+      })
+      alert('The pending list could not be read in full, so nothing was approved. Refresh and try again.')
+      return
+    }
+    const ids = pendingRead.rows.map(p => p.id)
     if (ids.length === 0) {
       alert('No pending vehicles to approve.')
       return
@@ -1960,15 +2004,27 @@ export default function ManagerPortal() {
   //     doesn't inspect), but stable for future callers.
   async function fetchResidents(
     property: string,
-  ): Promise<{ ok: true } | { ok: false; reason: 'error' | 'unexpectedly_empty' | 'superseded' }> {
+  ): Promise<{ ok: true } | { ok: false; reason: 'error' | 'unexpectedly_empty' | 'superseded' | 'incomplete' }> {
     // Bump the token BEFORE the await. On return, compare — if another
     // fetchResidents call bumped it in the meantime, the response we
     // just got belongs to a prior request the user is no longer looking
     // at. Discarding avoids overwriting state with stale (usually
     // zero-row) data from a property they've since switched away from.
     const token = ++fetchResidentsToken.current
-    const { data, error } = await supabase
-      .from('residents').select('*').ilike('property', property).order('unit')
+    // 🔴 PAGED AND COUNT-ASSERTED. Nantucket is at 298 residents against
+    // the 1,000-row ceiling, so this does not truncate today — but the
+    // breakdown in the super-admin Footprint panel was the identical
+    // read with a company filter instead of a property one, and it was
+    // silently returning 1,000 of 1,312. The token check below still
+    // runs after the whole paged read, so a property switch mid-paging
+    // discards the result exactly as before.
+    const read = await pageAll<Record<string, any>>((from, to) =>
+      supabase.from('residents')
+        .select('*', { count: 'exact' })
+        .ilike('property', property)
+        .order('unit')
+        .range(from, to))
+    const { rows: pagedRows, error } = read
     if (token !== fetchResidentsToken.current) {
       console.info('[Manager fetchResidents] superseded — discarding', {
         property, token, current: fetchResidentsToken.current,
@@ -1984,7 +2040,20 @@ export default function ManagerPortal() {
       // Prior state PRESERVED — do NOT nuke pendingResidents/residents.
       return { ok: false, reason: 'error' }
     }
-    const all = data ?? []
+    // 🔴 A SHORT READ IS NOT AN EMPTY PROPERTY AND NOT A STALE VIEW.
+    // It gets its own outcome: without one it would fall through to the
+    // classifier below, which would call a truncated read either "ok"
+    // (if some rows arrived) or "unexpectedly_empty" (if none did) —
+    // and the second of those tells the manager their account may be
+    // deactivated, which would be a fabricated explanation.
+    if (read.incomplete) {
+      console.error('[Manager fetchResidents] INCOMPLETE —', read.rows.length, 'of', read.expected, { property })
+      setResidentsFetchState({ status: 'incomplete', at: Date.now() })
+      // Prior state PRESERVED, tag untouched — same discipline as the
+      // error and unexpectedly_empty branches.
+      return { ok: false, reason: 'incomplete' }
+    }
+    const all = pagedRows
     console.info('[Manager fetchResidents] result', { property, count: all.length })
     // "Unexpectedly empty" branch. The tag is read, NOT `residents.length`
     // — see the residentsStateFor declaration for why the state length is
@@ -2234,14 +2303,26 @@ export default function ManagerPortal() {
     // the vehicle's own unit (2026-08-04). Surface fetches this once
     // for the confirmation dialog count and passes it to runBulkApprove
     // (avoids double-query).
-    const { data: allPendingVehicles, error: vehListErr } = await supabase
-      .from('vehicles').select('id, plate, resident_email, unit')
-      .ilike('property', manager.name).eq('status', 'pending')
-    if (vehListErr) {
-      console.error('[Manager approveAllPendingCrm] pending-vehicles list fetch failed', vehListErr)
-      alert(`Could not load pending vehicles: ${vehListErr.message}\n\nNo approvals were attempted.`)
+    // Count-asserted for the same reason as approveAllPendingProperty:
+    // this list is both the confirmation-dialog count AND the set that
+    // gets approved, so a short read makes the dialog understate and
+    // the batch under-act in one stroke.
+    const vehRead = await pageAll<{ id: string; plate: string | null; resident_email: string | null; unit?: string | null }>((from, to) =>
+      supabase.from('vehicles').select('id, plate, resident_email, unit', { count: 'exact' })
+        .ilike('property', manager.name).eq('status', 'pending')
+        .range(from, to))
+    if (vehRead.error) {
+      console.error('[Manager approveAllPendingCrm] pending-vehicles list fetch failed', vehRead.error)
+      alert(`Could not load pending vehicles: ${vehRead.error.message}\n\nNo approvals were attempted.`)
       return
     }
+    if (vehRead.incomplete) {
+      console.error('[Manager approveAllPendingCrm] pending-vehicles list INCOMPLETE —',
+        vehRead.rows.length, 'of', vehRead.expected)
+      alert('The pending vehicle list could not be read in full, so no approvals were attempted. Refresh and try again.')
+      return
+    }
+    const allPendingVehicles = vehRead.rows
     const rCount = pendingResidentsForBulk.length
     const vCount = (allPendingVehicles ?? []).length
     if (rCount === 0 && vCount === 0) {
@@ -3938,10 +4019,16 @@ export default function ManagerPortal() {
     // B210 (2026-06-24): dispute_requests count query removed from
     // the insights Promise.all; the disputeRate metric is gone (dispute
     // flow retired). drData no longer destructured.
-    const [{ data: vData }, { data: vehData }] = await Promise.all([
+    const [{ data: vData }, vehRead] = await Promise.all([
       // B175 — analytics counter excludes voided violations.
       supabase.from('violations').select('created_at,tow_ticket_generated').eq('is_confirmed', true).is('voided_at', null).ilike('property', manager.name).gte('created_at', sixMoAgo.toISOString()),
-      supabase.from('vehicles').select('status,is_active').ilike('property', manager.name),
+      // Same worst case as fetchVehicles (661 at Green Acres): these
+      // rows are counted, so a short read reports a smaller permit
+      // total as fact. Paged rather than counted per status because the
+      // caller derives several numbers from the one list.
+      pageAll<{ status: string; is_active: boolean }>((from, to) =>
+        supabase.from('vehicles').select('status,is_active', { count: 'exact' })
+          .ilike('property', manager.name).range(from, to)),
     ])
     const viols = vData || []
 
@@ -3964,8 +4051,18 @@ export default function ManagerPortal() {
     const thisMonthCount = viols.filter((v: any) => new Date(v.created_at) >= thisMonthStart).length
     const lastMonthCount = viols.filter((v: any) => { const d = new Date(v.created_at); return d >= lastMonthStart && d < thisMonthStart }).length
 
-    const vehs = vehData || []
-    const complianceRate = vehs.length > 0 ? Math.round((vehs.filter((v: any) => v.is_active).length / vehs.length) * 100) : 100
+    // 🔴 A COMPLIANCE RATE OFF A PARTIAL LIST IS A WRONG PERCENTAGE,
+    // NOT A SMALLER ONE — the numerator and denominator are both
+    // truncated, so it reads plausible and cannot be sanity-checked
+    // against anything on screen. null suppresses the metric instead.
+    const vehs = vehRead.incomplete || vehRead.error ? null : vehRead.rows
+    if (vehs === null) {
+      console.error('[Manager insights] vehicle list not complete —', {
+        rows: vehRead.rows.length, expected: vehRead.expected, error: vehRead.error,
+      })
+    }
+    const complianceRate = vehs === null ? null
+      : vehs.length > 0 ? Math.round((vehs.filter((v: any) => v.is_active).length / vehs.length) * 100) : 100
     // B210 (2026-06-24): disputeRate metric removed (dispute flow retired)
 
     const peakDayIdx = byDay.indexOf(Math.max(...byDay))
@@ -5159,6 +5256,31 @@ export default function ManagerPortal() {
           <div style={{ background:'#2a1015', border:'1px solid #7f1d1d', borderRadius:'8px', padding:'12px 14px', marginBottom:'12px' }}>
             <p style={{ color:'#fca5a5', fontSize:'13px', margin:0, lineHeight:1.5 }}>
               Couldn&apos;t refresh the resident list. Showing the last version — try again in a moment.
+            </p>
+          </div>
+        )}
+        {/* 🔴 "INCOMPLETE" IS ITS OWN BANNER, NOT ONE OF THE OTHER TWO.
+            A truncated read is neither a failed request nor a property
+            with nobody in it, and the unexpectedly_empty copy below
+            offers the manager a cause — "your account may have been
+            deactivated" — that would be invented in this case. */}
+        {activeTab === 'residents' && manager && residentsFetchState.status === 'incomplete' && (
+          <div style={{ background:'#2a1015', border:'1px solid #7f1d1d', borderRadius:'8px', padding:'12px 14px', marginBottom:'12px' }}>
+            <p style={{ color:'#fca5a5', fontSize:'13px', margin:'0 0 6px', lineHeight:1.5, fontWeight:600 }}>
+              The resident list came back incomplete.
+            </p>
+            <p style={{ color:'#fca5a5', fontSize:'12px', margin:0, lineHeight:1.5, opacity:0.85 }}>
+              Showing the last version below. Refresh before acting on it — do not treat someone being absent from this list as proof they are not a resident here.
+            </p>
+          </div>
+        )}
+        {activeTab === 'vehicles' && manager && vehiclesFetchFailed && (
+          <div style={{ background:'#2a1015', border:'1px solid #7f1d1d', borderRadius:'8px', padding:'12px 14px', marginBottom:'12px' }}>
+            <p style={{ color:'#fca5a5', fontSize:'13px', margin:'0 0 6px', lineHeight:1.5, fontWeight:600 }}>
+              The vehicle list could not be read in full.
+            </p>
+            <p style={{ color:'#fca5a5', fontSize:'12px', margin:0, lineHeight:1.5, opacity:0.85 }}>
+              Showing the last version below. Refresh before acting on it — a plate missing from this list is not evidence the vehicle is unregistered.
             </p>
           </div>
         )}
@@ -6843,7 +6965,15 @@ export default function ManagerPortal() {
                   {[
                     { label:'This Month', val:mgAnalytics.thisMonthCount, sub: mgAnalytics.lastMonthCount > 0 ? `${mgAnalytics.thisMonthCount > mgAnalytics.lastMonthCount ? '↑' : '↓'} ${Math.abs(mgAnalytics.thisMonthCount - mgAnalytics.lastMonthCount)} vs last mo` : '—', subColor: mgAnalytics.thisMonthCount > mgAnalytics.lastMonthCount ? '#E24B4A' : '#1D9E75' },
                     { label:'Last Month', val:mgAnalytics.lastMonthCount, sub:'violations', subColor:'#555' },
-                    { label:'Vehicle Compliance', val:`${mgAnalytics.complianceRate}%`, sub:'of vehicles registered', subColor:'#555', valColor: mgAnalytics.complianceRate >= 80 ? '#1D9E75' : '#E24B4A' },
+                    // complianceRate is null when the vehicle list could not be
+                    // read in full. Rendering `null%` in red would read as a
+                    // catastrophic compliance figure rather than a missing one.
+                    { label:'Vehicle Compliance',
+                      val: mgAnalytics.complianceRate === null ? '—' : `${mgAnalytics.complianceRate}%`,
+                      sub: mgAnalytics.complianceRate === null ? 'could not be read in full' : 'of vehicles registered',
+                      subColor:'#555',
+                      valColor: mgAnalytics.complianceRate === null ? '#555'
+                        : mgAnalytics.complianceRate >= 80 ? '#1D9E75' : '#E24B4A' },
                     // B210 (2026-06-24): Dispute Rate insights chip removed (dispute flow retired)
                   ].map((c, i) => (
                     <div key={i} style={{ background:'#161b26', border:'1px solid #2a2f3d', borderRadius:'10px', padding:'14px' }}>
