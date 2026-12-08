@@ -39,6 +39,7 @@
 'use client'
 
 import { useState, useEffect } from 'react'
+import { pageAll } from '../../lib/paged-read'
 import { supabase } from '../../supabase'
 import { getCompanyContext } from '../../lib/tier'
 import { normalizePlate } from '../../lib/plate'
@@ -112,6 +113,8 @@ export default function ManagerMobilePage() {
   const [pendingResidents, setPendingResidents] = useState<PendingResident[]>([])
   const [pendingVehicles, setPendingVehicles] = useState<PendingVehicle[]>([])
   const [queueLoading, setQueueLoading] = useState<boolean>(false)
+  /** The pending queue could not be confirmed complete. */
+  const [queueIncomplete, setQueueIncomplete] = useState(false)
   const [busyResidentId, setBusyResidentId] = useState<string | null>(null)
   const [busyVehicleId, setBusyVehicleId] = useState<string | null>(null)
   const [bulkBusy, setBulkBusy] = useState<boolean>(false)
@@ -198,20 +201,37 @@ export default function ManagerMobilePage() {
   async function refetchPending(prop: string = property) {
     if (!prop) return
     setQueueLoading(true)
-    const { data: rData, error: rErr } = await supabase
-      .from('residents')
-      .select('id, name, unit, email')
-      .ilike('property', escapeIlikeValue(prop))
-      .eq('status', 'pending')
-      .order('unit')
-    if (rErr) console.error('[Manager mobile] pending residents fetch failed', rErr)
-    const { data: vData, error: vErr } = await supabase
-      .from('vehicles')
-      .select('id, plate, unit, make, model, color, resident_email')
-      .ilike('property', escapeIlikeValue(prop))
-      .eq('status', 'pending')
-      .order('unit')
-    if (vErr) console.error('[Manager mobile] pending vehicles fetch failed', vErr)
+    // 🔴 THE PENDING LIST IS THE CONFIRMATION on this surface — a
+    // manager approves straight from the row. Both errors were logged
+    // and then ignored, so a failed read rendered as "nothing pending"
+    // and the queue looked done. Paged and asserted; on either failure
+    // the queue is not replaced.
+    const rRead = await pageAll<PendingResident>((from, to) =>
+      supabase.from('residents')
+        .select('id, name, unit, email', { count: 'exact' })
+        .ilike('property', escapeIlikeValue(prop))
+        .eq('status', 'pending')
+        .order('unit')
+        .range(from, to) as never)
+    const vRead = await pageAll<PendingVehicle>((from, to) =>
+      supabase.from('vehicles')
+        .select('id, plate, unit, make, model, color, resident_email', { count: 'exact' })
+        .ilike('property', escapeIlikeValue(prop))
+        .eq('status', 'pending')
+        .order('unit')
+        .range(from, to) as never)
+    if (rRead.error || rRead.incomplete || vRead.error || vRead.incomplete) {
+      console.error('[Manager mobile] pending queue not complete', {
+        residents: rRead.error ?? (rRead.incomplete ? `${rRead.rows.length} of ${rRead.expected}` : 'ok'),
+        vehicles: vRead.error ?? (vRead.incomplete ? `${vRead.rows.length} of ${vRead.expected}` : 'ok'),
+      })
+      setQueueIncomplete(true)
+      setQueueLoading(false)
+      return
+    }
+    setQueueIncomplete(false)
+    const rData = rRead.rows
+    const vData = vRead.rows
     setPendingResidents((rData ?? []) as PendingResident[])
     setPendingVehicles((vData ?? []) as PendingVehicle[])
     setQueueLoading(false)
@@ -544,7 +564,14 @@ export default function ManagerMobilePage() {
 
         {queueLoading && total === 0 && <p style={{ color: C.muted, textAlign: 'center', marginTop: '30px' }}>Loading…</p>}
 
-        {!queueLoading && total === 0 && (
+        {/* "Nothing waiting." is the sentence a manager stops working on.
+            It must not be what a failed or partial read looks like. */}
+        {!queueLoading && queueIncomplete && (
+          <p style={{ color: '#d08770', textAlign: 'center', marginTop: '40px', fontSize: '13px', lineHeight: 1.5, padding: '0 16px' }}>
+            The pending queue could not be loaded. Pull to refresh — this is not the same as nothing waiting.
+          </p>
+        )}
+        {!queueLoading && !queueIncomplete && total === 0 && (
           <p style={{ color: C.muted, textAlign: 'center', marginTop: '40px', fontSize: '14px' }}>Nothing waiting.</p>
         )}
 

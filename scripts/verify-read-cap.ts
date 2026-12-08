@@ -294,6 +294,108 @@ interface Finding {
   inProps: boolean
 }
 
+
+/**
+ * How one `.from(table)...` chain classifies.
+ *
+ * 🔴 EXTRACTED SO IT CAN BE TESTED ON FIXTURES RATHER THAN ON THE REPO.
+ * The pin in C2 used to name a real file that was known to be
+ * misclassified; every time one got fixed the pin went red and had to
+ * be moved, and once the baseline reached 0 there was no known-bad site
+ * left to point at. A classifier judged only against code that is
+ * actively being fixed has no fixed reference at all. It is now run
+ * against literal snippets below, which do not move.
+ */
+type Verdict = 'write' | 'not-a-select' | 'sanctioned' | Finding['kind']
+
+function classifyChain(
+  src: string, idx: number, table: string, cappable: Set<string>,
+): { verdict: Verdict; cols: string[]; inProps: boolean } {
+  const ch = chainFrom(src, idx)
+  const cols = [...ch.matchAll(/\.(?:eq|neq|ilike|like|in|is|gt|gte|lt|lte)\(\s*['"]([a-z_]+)['"]/g)]
+    .map(x => x[1])
+  const inProps = /\.in\(\s*['"]property['"]\s*,/.test(ch)
+  const out = (verdict: Verdict) => ({ verdict, cols, inProps })
+
+  // A write is not a read: `.insert(rows).select('id')` returns only
+  // what was written. Testing for `.select(` alone called 8 of these
+  // full-table reads.
+  if (/\.(insert|update|upsert|delete)\(/.test(ch)) return out('write')
+  if (!/\.select\(/.test(ch)) return out('not-a-select')
+
+  // Limits and ranges, resolved through constants.
+  let nearCeiling = false
+  let unresolvable = false
+  for (const lm of ch.matchAll(/\.limit\(\s*([^),]+?)\s*\)/g)) {
+    const n = resolveNum(lm[1], src)
+    if (n === null) unresolvable = true
+    else if (n >= NEAR_CEILING) nearCeiling = true
+  }
+  let windowed = false
+  for (const rm of ch.matchAll(/\.range\(\s*([^,]+?)\s*,\s*([^),]+?)\s*\)/g)) {
+    const a = resolveNum(rm[1], src), b = resolveNum(rm[2], src)
+    if (a === null || b === null) continue   // pageAll's (from,to) — handled below
+    const width = b - a + 1
+    if (width >= NEAR_CEILING) nearCeiling = true
+    else windowed = true
+  }
+  const smallLimit = [...ch.matchAll(/\.limit\(\s*([^),]+?)\s*\)/g)]
+    .some(x => { const n = resolveNum(x[1], src); return n !== null && n < NEAR_CEILING })
+
+  if (nearCeiling) return out('near-ceiling-limit')
+  if (unresolvable) return out('unresolvable-limit')
+
+  if (!cappable.has(table)) return out('sanctioned')
+  if (/head:\s*true/.test(ch)) return out('sanctioned')
+  if (/\.(single|maybeSingle)\(\)/.test(ch)) return out('sanctioned')
+  if (smallLimit || windowed) return out('sanctioned')
+  // 🔴 pageAll IS THE BLESSED WAY to read a whole set: it asserts the
+  // rows against the server's count. `count: 'exact'` on its own is NOT
+  // accepted — the first draft of the claim fix had the count and no
+  // comparison, and a count nobody checks is decoration.
+  if (/\.range\(\s*from\s*,\s*to\s*\)/.test(ch) || /\.range\(\s*f\s*,\s*t\s*\)/.test(ch)) {
+    return out('sanctioned')
+  }
+  // A read that compares itself against the server's count is acceptable
+  // whether or not it pages. Paged, it gets everything. Unpaged, it
+  // still cannot LIE: a short read fails the comparison and the caller
+  // refuses, which is the standard. `property-active` does exactly this
+  // for the 47 staff rows that drive the cascade plan.
+  //
+  // 🔴 THE READ MUST ITSELF ASK FOR THE COUNT OR PAGE. Without this
+  // conjunct the block search alone sanctioned any read that merely
+  // SHARED A SCOPE with someone else's assertion — which in a
+  // 7,000-line component is most of them, and it waved through ten real
+  // findings in app/manager/page.tsx at once.
+  const asksForCount = /count:\s*['"]exact['"]/.test(ch) || /\.range\(/.test(ch)
+  if (asksForCount && assertsCompleteness(enclosingBlock(src, idx))) return out('sanctioned')
+  if (cols.some(c => STRUCTURAL[c])) return out('sanctioned')
+  // 🔴 A PAIR, NEVER `unit` ALONE. Unit numbers repeat across
+  // properties, so `unit` by itself bounds nothing; `unit` AND
+  // `property` together bound to one apartment's occupants. Measured
+  // across all 1,384 residents and 2,312 vehicles: the worst pair holds
+  // 5 residents and 14 vehicles, and 0 rows have a blank unit. That is
+  // a bound set by how many people and cars fit in a flat — it does not
+  // grow when A1 adds a property, which is the distinction this gate
+  // turns on.
+  if (cols.includes('unit') && (cols.includes('property') || cols.includes('property_id'))) {
+    return out('sanctioned')
+  }
+  // 🔴 A QUERY BUILT UP THROUGH REASSIGNMENT is still one query. `let q
+  // = supabase.from('spaces').select(...)` then `q = q.eq(...)` then `q
+  // = q.range(...)`: the chain parser stops at the first statement and
+  // cannot see the window applied 40 lines later. app/lib/spaces.ts
+  // listSpaces is exactly that, a deliberately paginated list.
+  const decl = src.slice(Math.max(0, idx - 200), idx)
+    .match(/(?:const|let)\s+([\w$]+)\s*(?::[^=]+)?=\s*[\w$.]*\s*$/)
+  if (decl) {
+    const v = decl[1]
+    const staged = new RegExp(`\\b${decl[1]}\\s*=\\s*${v}\\s*[\\s\\S]{0,400}?\\.(range|limit)\\(`)
+    if (staged.test(enclosingBlock(src, idx))) return out('sanctioned')
+  }
+  return out('unbounded')
+}
+
 async function main() {
   const url = env('NEXT_PUBLIC_SUPABASE_URL')
   const key = env('SUPABASE_SERVICE_ROLE_KEY')
@@ -353,103 +455,19 @@ async function main() {
     let m: RegExpExecArray | null
     while ((m = re.exec(src)) !== null) {
       const table = m[1]
-      const ch = chainFrom(src, m.index)
-      // A write is not a read: `.insert(rows).select('id')` returns only
-      // what was written. Testing for `.select(` alone called 8 of these
-      // full-table reads.
-      if (/\.(insert|update|upsert|delete)\(/.test(ch)) { writes++; continue }
-      if (!/\.select\(/.test(ch)) continue
+      const { verdict, cols, inProps } = classifyChain(src, m.index, table, cappable)
+      if (verdict === 'write') { writes++; continue }
+      if (verdict === 'not-a-select') continue
       reads++
+      if (verdict === 'sanctioned') { sanctioned++; continue }
       const line = src.slice(0, m.index).split('\n').length
-      const where = `${f}:${line}`
-
-      // Limits and ranges, resolved through constants.
-      let nearCeiling = false
-      let unresolvable = false
-      for (const lm of ch.matchAll(/\.limit\(\s*([^),]+?)\s*\)/g)) {
-        const n = resolveNum(lm[1], src)
-        if (n === null) unresolvable = true
-        else if (n >= NEAR_CEILING) nearCeiling = true
-      }
-      let windowed = false
-      for (const rm of ch.matchAll(/\.range\(\s*([^,]+?)\s*,\s*([^),]+?)\s*\)/g)) {
-        const a = resolveNum(rm[1], src), b = resolveNum(rm[2], src)
-        if (a === null || b === null) continue   // pageAll's (from,to) — handled below
-        const width = b - a + 1
-        if (width >= NEAR_CEILING) nearCeiling = true
-        else windowed = true
-      }
-      const smallLimit = [...ch.matchAll(/\.limit\(\s*([^),]+?)\s*\)/g)]
-        .some(x => { const n = resolveNum(x[1], src); return n !== null && n < NEAR_CEILING })
-
-      const cols = [...ch.matchAll(/\.(?:eq|neq|ilike|like|in|is|gt|gte|lt|lte)\(\s*['"]([a-z_]+)['"]/g)]
-        .map(x => x[1])
       const kk = `${f}|${table}|${cols.join(',')}`
       const occ = (seen.get(kk) ?? 0)
       seen.set(kk, occ + 1)
-      const fk = `${kk}|${occ}`
-
-      const inProps = /\.in\(\s*['"]property['"]\s*,/.test(ch)
-      if (nearCeiling) { found.push({ key: fk, where, table, cols, kind: 'near-ceiling-limit', inProps }); continue }
-      if (unresolvable) { found.push({ key: fk, where, table, cols, kind: 'unresolvable-limit', inProps }); continue }
-
-      if (!cappable.has(table)) { sanctioned++; continue }
-      if (/head:\s*true/.test(ch)) { sanctioned++; continue }
-      if (/\.(single|maybeSingle)\(\)/.test(ch)) { sanctioned++; continue }
-      if (smallLimit || windowed) { sanctioned++; continue }
-      // 🔴 pageAll IS THE ONE BLESSED WAY to read a whole set: it is the
-      // only thing here that asserts the rows against the server's count.
-      // `count: 'exact'` on its own is NOT accepted — the first version
-      // of the claim-route fix had the count and no comparison, and a
-      // count nobody checks is decoration.
-      const inPageAll = /\.range\(\s*from\s*,\s*to\s*\)/.test(ch) || /\.range\(\s*f\s*,\s*t\s*\)/.test(ch)
-      if (inPageAll) { sanctioned++; continue }
-      // A read that compares itself against the server's count is
-      // acceptable whether or not it pages. Paged, it gets everything.
-      // Unpaged, it still cannot LIE: a short read fails the comparison
-      // and the caller refuses, which is the standard — never show a
-      // smaller number as if it were the truth. `property-active` does
-      // exactly this for the 47 staff rows that drive the cascade plan.
-      //
-      // 🔴 THE READ MUST ITSELF ASK FOR THE COUNT OR PAGE. Without this
-      // conjunct the block search alone sanctioned any read that merely
-      // SHARED A SCOPE with someone else's assertion — which in a
-      // 7,000-line component is most of them.
-      const asksForCount = /count:\s*['"]exact['"]/.test(ch) || /\.range\(/.test(ch)
-      if (asksForCount && assertsCompleteness(enclosingBlock(src, m.index))) { sanctioned++; continue }
-      if (cols.some(c => STRUCTURAL[c])) { sanctioned++; continue }
-      // 🔴 A PAIR, NEVER `unit` ALONE. Unit numbers repeat across
-      // properties, so `unit` by itself bounds nothing; `unit` AND
-      // `property` together bound to one apartment's occupants.
-      // Measured 2026-12-08 across all 1,384 residents and 2,312
-      // vehicles: the worst (property, unit) pair holds 5 residents and
-      // 14 vehicles, and 0 rows have a blank unit. That is a bound set
-      // by how many people and cars fit in a flat — it does not grow
-      // when A1 adds a property, which is the whole distinction this
-      // gate turns on.
-      if (cols.includes('unit') && (cols.includes('property') || cols.includes('property_id'))) {
-        sanctioned++; continue
-      }
-      // 🔴 A QUERY BUILT UP THROUGH REASSIGNMENT. `let q = supabase
-      // .from('spaces').select(...)` then `q = q.eq(...)` and finally
-      // `q = q.range(...)` is one query, but the chain parser stops at
-      // the first statement and cannot see the window applied 40 lines
-      // later. app/lib/spaces.ts listSpaces is exactly this and it is a
-      // deliberately paginated list with page and pageSize arguments —
-      // correct code, and leaving it on the debt baseline would be the
-      // same error as flagging fetchUsers.
-      const decl = src.slice(Math.max(0, m.index - 200), m.index)
-        .match(/(?:const|let)\s+([\w$]+)\s*(?::[^=]+)?=\s*[\w$.]*\s*$/)
-      if (decl) {
-        const v = decl[1]
-        const block = enclosingBlock(src, m.index)
-        const staged = new RegExp(`\\b${v}\\s*=\\s*${v}\\s*[\\s\\S]{0,400}?\\.(range|limit)\\(`)
-        if (staged.test(block)) { sanctioned++; continue }
-      }
-
-      found.push({ key: fk, where, table, cols, kind: 'unbounded', inProps })
+      found.push({ key: `${kk}|${occ}`, where: `${f}:${line}`, table, cols, kind: verdict, inProps })
     }
   }
+
 
   chk('C1. the scan reached the code', reads > 200,
     `${reads} read chains, ${writes} writes skipped, ${sanctioned} sanctioned, ${files.length} files`)
@@ -469,32 +487,63 @@ async function main() {
   // So the classifier is pinned against one known-good and one
   // known-bad. If a future change to the heuristic flips either, the
   // gate fails here rather than quietly changing what it protects.
-  // Keyed on (file, table, filter columns) — NOT on the file, which has
-  // other reads of its own, and not on a line number, which moves. An
-  // earlier version keyed on the file alone and reported a miss that
-  // was really the genuine finding at app/admin/page.tsx:264.
-  const foundTriples = new Set(found.map(f => `${f.where.replace(/:\d+$/, '')}|${f.table}|${f.cols.join(',')}`))
-  const CALIB: [string, 'sanctioned' | 'finding', string][] = [
-    ['app/admin/page.tsx|user_roles|', 'sanctioned',
-      'fetchUsers pages with .range() and refuses on all.length !== count (6a8e55d)'],
-    ['app/api/admin/property-active/route.ts|user_roles|role', 'sanctioned',
-      'asks for count: exact and refuses a short read before building the cascade plan (6a8e55d)'],
-    // 🔴 REPOINT THIS WHEN THE SITE IT NAMES GETS FIXED, and expect the
-    // gate to fail the moment you do. The first pin named
-    // app/manager/page.tsx fetchResidents; fixing it in a3fc5a0 turned
-    // this check red, which is the pin working — a calibration case is
-    // only worth having if it refuses to drift quietly. Any site still
-    // on the baseline will do; it exists to catch the classifier
-    // getting LOOSER, which once sanctioned ten real findings at once.
-    ['app/manager/mobile/page.tsx|residents|property,status', 'finding',
-      'the mobile resident list is .select(...).eq(property).eq(status) with no count and no assertion'],
+  // ── C2. the classifier, against fixtures ─────────────────────────
+  // 🔴 CLASSIFYING A READ IS A JUDGEMENT, AND BOTH WAYS OF GETTING IT
+  // WRONG HAPPENED WHILE THIS GATE WAS BEING WRITTEN:
+  //
+  //   • too strict put correctly-paged, count-asserted reads on the
+  //     debt baseline — and a baseline holding correct code teaches the
+  //     next reader that the list is noise, so the real entries get
+  //     skimmed past with it. Seven entries were this.
+  //   • too loose waved through ten REAL findings in
+  //     app/manager/page.tsx at once, because a block climb found
+  //     somebody else's assertion 1,250 lines away. A false green on a
+  //     live defect is strictly worse than a false entry on a list.
+  //
+  // These were pinned against real files until the baseline reached 0
+  // and there was no known-bad site left to name — and every fix in
+  // between turned the pin red and moved it. Fixtures do not move.
+  const FIXTURE_TABLE = 'residents'
+  const FIXTURES: [string, Verdict, string][] = [
+    ['const r = await db.from(\'residents\').select(\'*\').eq(\'company\', c)',
+      'unbounded', 'a company filter is not a bound — this is the Footprint defect'],
+    ['const r = await db.from(\'residents\').select(\'*\').eq(\'property\', p).eq(\'status\', s)',
+      'unbounded', 'property plus status bounds nothing; both grow with the business'],
+    ['const r = await pageAll((from, to) => db.from(\'residents\').select(\'*\', { count: \'exact\' }).eq(\'company\', c).range(from, to))',
+      'sanctioned', 'pageAll pages and asserts against the server count'],
+    ['const r = await db.from(\'residents\').select(\'*\', { count: \'exact\', head: true }).eq(\'company\', c)',
+      'sanctioned', 'a count-only read has no rows to truncate'],
+    ['const r = await db.from(\'residents\').select(\'*\').ilike(\'email\', e)',
+      'sanctioned', 'email is structural — one person, one row'],
+    ['const r = await db.from(\'residents\').select(\'*\').eq(\'unit\', u).eq(\'property\', p)',
+      'sanctioned', 'unit AND property bound to one apartment'],
+    ['const r = await db.from(\'residents\').select(\'*\').eq(\'unit\', u)',
+      'unbounded', 'unit ALONE is not a bound — unit numbers repeat across properties'],
+    ['const r = await db.from(\'residents\').select(\'id\').eq(\'company\', c).limit(SCAN); const SCAN = 1000',
+      'near-ceiling-limit', 'a limit at the cap cannot fail loudly — the tow-log dropdowns'],
+    ['const r = await db.from(\'residents\').insert(rows).select(\'id\')',
+      'write', 'an insert returning ids is not a table read'],
+    ['{ const n = 0; const r = await db.from(\'residents\').select(\'*\', { count: \'exact\' }).eq(\'company\', c); if (r.data.length !== count) return }',
+      'sanctioned', 'asks for the count and compares against it, so it cannot lie'],
+    ['{ const other = await db.from(\'x\').select(\'*\', { count: \'exact\' }); if (a.length !== count) {} const r = await db.from(\'residents\').select(\'*\').eq(\'company\', c) }',
+      'unbounded', 'sharing a scope with someone else\'s assertion is not asserting'],
   ]
-  for (const [triple, want, why] of CALIB) {
-    const isFinding = foundTriples.has(triple)
-    const ok = want === 'finding' ? isFinding : !isFinding
-    const [file, table] = triple.split('|')
-    chk(`C2. ${path.basename(file)} ${table} classifies as ${want}`, ok, why)
+  const cappableFixture = new Set([FIXTURE_TABLE])
+  let fixturesRun = 0
+  const fixtureFails: string[] = []
+  for (const [code, want, why] of FIXTURES) {
+    const idx = code.indexOf(".from('" + FIXTURE_TABLE + "')")
+    if (idx < 0) { fixtureFails.push(`fixture does not contain the table: ${why}`); continue }
+    const got = classifyChain(code, idx, FIXTURE_TABLE, cappableFixture).verdict
+    fixturesRun++
+    if (got !== want) fixtureFails.push(`wanted ${want}, got ${got} — ${why}\n        ${code.slice(0, 110)}`)
   }
+  chk(`C2. the classifier agrees with all ${FIXTURES.length} fixtures`, fixtureFails.length === 0,
+    fixtureFails.length === 0
+      ? `${fixturesRun} judged`
+      : '\n     ' + fixtureFails.join('\n     '))
+  chk('C3. every fixture was actually judged', fixturesRun === FIXTURES.length,
+    `${fixturesRun} of ${FIXTURES.length} — a fixture that is never run verifies nothing`)
 
   // ── D. the ratchet ────────────────────────────────────────────────
   console.log('\n── D. the ratchet ──')
@@ -591,7 +640,7 @@ async function main() {
   }
 
   // Count-asserted, derived by RUNNING this gate.
-  const EXPECTED = 16
+  const EXPECTED = 15
   const ran = checks
   console.log('')
   chk(`all ${EXPECTED} checks were reached`, ran === EXPECTED, `ran ${ran}`)

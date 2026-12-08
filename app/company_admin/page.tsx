@@ -206,7 +206,11 @@ export default function CompanyAdminPortal() {
 
   const [properties, setProperties] = useState<any[]>([])
   const [selectedProperty, setSelectedProperty] = useState<any>(null)
-  const [stats, setStats] = useState({ total_vehicles: 0, violations_today: 0, violations_week: 0, active_passes: 0 })
+  // total_vehicles is nullable: null means the count could not be read
+  // in full, which the tile renders as "—" rather than a smaller figure.
+  const [stats, setStats] = useState<{
+    total_vehicles: number | null; violations_today: number; violations_week: number; active_passes: number
+  }>({ total_vehicles: 0, violations_today: 0, violations_week: 0, active_passes: 0 })
   // CA CRM Round 2 punch-list B4 — default landing = Insights when redesign on
   // (v4 IA: subscriber sees ops metrics first, not the empty stat grid).
   const [activeTab, setActiveTab] = useState(CA_CRM_REDESIGN ? 'insights' : 'overview')
@@ -533,6 +537,8 @@ export default function CompanyAdminPortal() {
   // 2026-06-20 carry-forward 2: "loading" state prevents the empty unit list
   // mid-fetch from being read as "this property has no residents").
   const [caGuestAuthResidentsLoading, setCaGuestAuthResidentsLoading] = useState(false)
+  /** The guest-auth resident picker could not be confirmed complete. */
+  const [caGuestAuthResidentsIncomplete, setCaGuestAuthResidentsIncomplete] = useState(false)
   // B214 commit 4: renewal-patterns oversight (Q6 cheap insurance). Lazy-
   // loaded only when the collapsible section opens; chain-aware view filters
   // to >= 2 renewals so single renewals don't surface as noise.
@@ -715,7 +721,13 @@ export default function CompanyAdminPortal() {
   // Residents pool for assign/reassign dropdowns
   useEffect(() => {
     if (activeTab !== 'spaces' || !caSelectedSpacesProperty) { setCaSpacesResidents([]); return }
-    fetchActiveResidentsAtProperty(supabase, caSelectedSpacesProperty).then(setCaSpacesResidents)
+    fetchActiveResidentsAtProperty(supabase, caSelectedSpacesProperty)
+      .then(setCaSpacesResidents)
+      // The helper THROWS when it cannot confirm it read every
+      // resident. Without this catch that becomes an unhandled
+      // rejection and the picker just stays empty — a resident
+      // who cannot be assigned a space, with nothing said.
+      .catch(e => { console.error('[spaces residents] load failed', e); setCaSpacesResidents([]) })
   }, [activeTab, caSelectedSpacesProperty])
   // When the form's property dropdown changes, refetch residents at that
   // property to populate the unit dropdown options. caGuestAuthResidentsLoading
@@ -727,8 +739,26 @@ export default function CompanyAdminPortal() {
     setCaGuestAuthResidentsLoading(true)
     ;(async () => {
       try {
-        const { data } = await supabase.from('residents').select('email, name, unit, is_active').ilike('property', newGuestAuth.property).order('unit')
-        if (!cancelled) setCaGuestAuthResidents(data || [])
+        // The unit dropdown is built from this; a resident missing from
+        // it cannot be given a guest authorization. The surrounding
+        // `caGuestAuthResidentsLoading` exists precisely so an empty
+        // list mid-fetch is not read as "this property has no
+        // residents" — an incomplete read deserves the same care.
+        const read = await pageAll<Record<string, any>>((from, to) =>
+          supabase.from('residents')
+            .select('email, name, unit, is_active', { count: 'exact' })
+            .ilike('property', newGuestAuth.property)
+            .order('unit')
+            .range(from, to))
+        if (read.error || read.incomplete) {
+          console.error('[CA guest-auth residents] not complete —', {
+            property: newGuestAuth.property, rows: read.rows.length,
+            expected: read.expected, error: read.error,
+          })
+          if (!cancelled) { setCaGuestAuthResidents([]); setCaGuestAuthResidentsIncomplete(true) }
+          return
+        }
+        if (!cancelled) { setCaGuestAuthResidents(read.rows || []); setCaGuestAuthResidentsIncomplete(false) }
       } finally {
         if (!cancelled) setCaGuestAuthResidentsLoading(false)
       }
@@ -951,14 +981,29 @@ export default function CompanyAdminPortal() {
     const sixmo = new Date(); sixmo.setMonth(sixmo.getMonth() - 6)
     const today = new Date(); today.setHours(0, 0, 0, 0)
     const week = new Date(); week.setDate(week.getDate() - 7)
-    const [{ data: vehicles }, { data: viol }] = await Promise.all([
-      supabase.from('vehicles').select('id').ilike('property', property).eq('is_active', true),
+    const [vehicles, { data: viol }] = await Promise.all([
+      // total_vehicles is a count the CA quotes; 661 at Green Acres
+      // against the cap, so page it rather than publish `data.length`.
+      pageAll<{ id: string }>((from, to) =>
+        supabase.from('vehicles').select('id', { count: 'exact' })
+          .ilike('property', property).eq('is_active', true).range(from, to)),
       // B175 — analytics counter excludes voided violations.
       supabase.from('violations').select('created_at').eq('is_confirmed', true).is('voided_at', null).ilike('property', property).gte('created_at', sixmo.toISOString()),
     ])
     const todayCount = (viol || []).filter(v => new Date(v.created_at) >= today).length
     const weekCount = (viol || []).filter(v => new Date(v.created_at) >= week).length
-    setStats(s => ({ ...s, total_vehicles: vehicles?.length || 0, violations_today: todayCount, violations_week: weekCount }))
+    if (vehicles.error || vehicles.incomplete) {
+      console.error('[CA fetchStats] vehicles not complete —', {
+        property, rows: vehicles.rows.length, expected: vehicles.expected, error: vehicles.error,
+      })
+    }
+    setStats(s => ({
+      ...s,
+      // null rather than a smaller count: the tile renders "—".
+      total_vehicles: vehicles.error || vehicles.incomplete ? null : vehicles.rows.length,
+      violations_today: todayCount,
+      violations_week: weekCount,
+    }))
   }
 
   // 2026-07-29 silent-read sweep — every fetch below destructures error
@@ -4843,7 +4888,7 @@ export default function CompanyAdminPortal() {
         {/* ☠☠☠ DEAD BRANCH — CA_CRM_REDESIGN is true (page.tsx:73), so NOTHING BELOW THIS LINE UNTIL THE BLOCK CLOSES WILL EVER RENDER. It is a near-duplicate of a live block: grep hits land in both and nothing in the toolchain objects — tsc passes, build passes, deploy succeeds, feature absent. Two were lost here in two days (09-16 assign-drivers panel, 09-17 Plate Activity tab). New work goes in the CA_CRM_REDESIGN branch, or better, in a render function called from BOTH. Run `npx tsx scripts/check-dead-branch-additions.ts` before committing. docs/backlog/ca-crm-redesign-dead-branch-2026-09-17.md ☠☠☠ */}
         {!CA_CRM_REDESIGN && <div style={{ display:'grid', gridTemplateColumns:'repeat(4,1fr)', gap:'8px', marginBottom:'14px' }}>
           {[
-            { label:'Vehicles', value:stats.total_vehicles, color:'#C9A227' },
+            { label:'Vehicles', value: stats.total_vehicles === null ? '—' : stats.total_vehicles, color:'#C9A227' },
             { label:'Today', value:stats.violations_today, color:'#f44336' },
             { label:'This Week', value:stats.violations_week, color:'#ff9800' },
             { label:'Visitors', value:stats.active_passes, color:'#4caf50' },

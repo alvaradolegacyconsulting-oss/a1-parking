@@ -503,9 +503,20 @@ export default function ResidentPortal() {
     )
     const spaceNumbers = vehs.map((v: any) => v.space).filter(Boolean)
     if (spaceNumbers.length > 0) {
-      const { data: spaceData } = await supabase
-        .from('spaces').select('space_number, location_notes')
-        .ilike('property', property).in('space_number', spaceNumbers)
+      // Bounded by the resident's own space numbers, so small by
+      // construction — paged for the same reason as the rest: the
+      // discarded error meant a failed read rendered as "no location
+      // notes" rather than as a read that did not happen.
+      const spaceRead = await pageAll<{ space_number: string; location_notes: string | null }>((from, to) =>
+        supabase.from('spaces').select('space_number, location_notes', { count: 'exact' })
+          .ilike('property', property).in('space_number', spaceNumbers)
+          .range(from, to))
+      if (spaceRead.error || spaceRead.incomplete) {
+        console.error('[Resident space notes] not complete —', {
+          rows: spaceRead.rows.length, expected: spaceRead.expected, error: spaceRead.error,
+        })
+      }
+      const spaceData = spaceRead.error || spaceRead.incomplete ? null : spaceRead.rows
       const notesMap: Record<string, string> = {}
       ;(spaceData || []).forEach((s: any) => { if (s.location_notes) notesMap[s.space_number] = s.location_notes })
       setVehicles(vehs.map((v: any) => ({ ...v, _space_notes: notesMap[v.space] || null })))

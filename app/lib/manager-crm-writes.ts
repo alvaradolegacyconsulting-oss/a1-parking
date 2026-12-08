@@ -37,6 +37,7 @@
 // — grep for these tags continues to work.
 
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { pageAll } from './paged-read'
 import { logAudit } from './audit'
 import { escapeIlikeValue } from './supabase-query-escape'
 import type { BulkApproveSummaryInput } from './bulk-approve-summary'
@@ -980,13 +981,25 @@ export async function runBulkApprove(
   // resident is already active (later-added via +Request-Vehicle) would be
   // approved via a deny-list; that's the failure mode Mateo flagged
   // 2026-07-30. Allow-list requires known-good.
-  const { data: activeResidents, error: activeErr } = await supabase
-    .from('residents').select('email')
-    .ilike('property', escapeIlikeValue(property)).eq('is_active', true)
-  if (activeErr) {
-    console.error('[runBulkApprove] active-residents snapshot failed', activeErr)
-    return { ok: false, error: activeErr }
+  // 🔴 THIS IS AN ALLOW-LIST THAT GATES WRITES. Residents missing from
+  // this snapshot are treated as not-already-active, so a short read
+  // changes which rows a bulk approve acts on — silently, and with no
+  // trace afterwards distinguishing it from a smaller batch. Nantucket
+  // is at 298 active residents against the 1,000-row cap.
+  const activeRead = await pageAll<{ email: string | null }>((from, to) =>
+    supabase.from('residents').select('email', { count: 'exact' })
+      .ilike('property', escapeIlikeValue(property)).eq('is_active', true)
+      .range(from, to))
+  if (activeRead.error) {
+    console.error('[runBulkApprove] active-residents snapshot failed', activeRead.error)
+    return { ok: false, error: activeRead.error }
   }
+  if (activeRead.incomplete) {
+    console.error('[runBulkApprove] active-residents snapshot INCOMPLETE —',
+      activeRead.rows.length, 'of', activeRead.expected)
+    return { ok: false, error: { message: `The active-resident snapshot was incomplete (${activeRead.rows.length} of ${activeRead.expected}). Nothing was approved.` } as never }
+  }
+  const activeResidents = activeRead.rows
   const alreadyActiveEmails = new Set(
     (activeResidents ?? []).map(r => (r.email || '').toLowerCase().trim()).filter(Boolean)
   )

@@ -1,6 +1,7 @@
 'use client'
 import { useState, useEffect } from 'react'
 import { supabase } from '../supabase'
+import { pageAll } from '../lib/paged-read'
 import Papa from 'papaparse'
 import * as XLSX from 'xlsx'
 import { LineChart, Line, PieChart, Pie, Cell, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts'
@@ -143,6 +144,8 @@ export default function AdminPortal() {
   const [showActiveFacilities, setShowActiveFacilities] = useState(true)
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set())
   const [adminAnalyticsLoaded, setAdminAnalyticsLoaded] = useState(false)
+  /** The cross-tenant resident read could not be confirmed complete. */
+  const [propertyCountsIncomplete, setPropertyCountsIncomplete] = useState(false)
   const [adminAnalytics, setAdminAnalytics] = useState<any>(null)
   // B217 — double-click submit guards. One state per handler so a
   // concurrent saveProperty doesn't lock the addProperty button (or
@@ -260,18 +263,45 @@ export default function AdminPortal() {
     // (per Spaces v1 + Door 5b usage). One bulk query, group client-side
     // by lowercase property name to handle minor case drift between
     // properties.name and residents.property.
-    const { data: residentRows } = await supabase
-      .from('residents')
-      .select('property')
-      .eq('is_active', true)
-    const residentCountByProp: Record<string, number> = {}
-    for (const r of (residentRows ?? [])) {
-      const key = String(r.property ?? '').trim().toLowerCase()
-      if (!key) continue
-      residentCountByProp[key] = (residentCountByProp[key] || 0) + 1
+    // 🔴 LIVE TRUNCATION, MEASURED 2026-12-08: this reads active
+    // residents across EVERY tenant — 1,263 rows against the 1,000-row
+    // cap — and the per-property counts beside each property name were
+    // built from the 1,000 that arrived. Orleans showed 27 against 277.
+    // Same defect as the console Footprint panel, a different screen.
+    const residentRead = await pageAll<{ property: string | null }>((from, to) =>
+      supabase.from('residents')
+        .select('property', { count: 'exact' })
+        .eq('is_active', true)
+        .range(from, to))
+    if (residentRead.error || residentRead.incomplete) {
+      console.error('[admin property counts] residents not complete —', {
+        rows: residentRead.rows.length, expected: residentRead.expected, error: residentRead.error,
+      })
+      setPropertyCountsIncomplete(true)
+    } else {
+      setPropertyCountsIncomplete(false)
+    }
+    const residentRows = residentRead.error || residentRead.incomplete ? null : residentRead.rows
+    // null stays null all the way to the render: a count built from a
+    // partial read is a specific wrong number next to a property name,
+    // and nothing else on that row would contradict it.
+    const residentCountByProp: Record<string, number> | null = residentRows === null ? null : {}
+    if (residentCountByProp !== null) {
+      for (const r of residentRows ?? []) {
+        const key = String(r.property ?? '').trim().toLowerCase()
+        if (!key) continue
+        residentCountByProp[key] = (residentCountByProp[key] || 0) + 1
+      }
     }
 
-    const exemptReport = exemptProps
+    // 🔴 THE THRESHOLD IS DERIVED FROM residentCount, SO A SHORT READ
+    // RAISES FALSE ALARMS RATHER THAN MISSING REAL ONES. threshold is
+    // ceil(PCT × residentCount), so Orleans counted at 27 instead of
+    // 277 drops its threshold roughly tenfold and the property gets
+    // flagged for having too many exempt plates when it does not. A
+    // flag that fires on properties that are fine is how the whole
+    // report stops being read.
+    const exemptReport = residentCountByProp === null ? null : exemptProps
       .map(p => {
         const exemptCount   = Array.isArray(p.exempt_plates) ? p.exempt_plates.length : 0
         const residentCount = residentCountByProp[String(p.name ?? '').trim().toLowerCase()] ?? 0
@@ -2273,6 +2303,14 @@ export default function AdminPortal() {
                     so disproportionate exempt counts get noticed without
                     adding manager friction. Flag = exempt_count > max(10,
                     ceil(0.10 * residents)). Informational only. */}
+                {propertyCountsIncomplete && (
+                  <div style={{ background:'#161b26', border:'1px solid #2a2f3d', borderRadius:'10px', padding:'14px', marginTop:'14px' }}>
+                    <p style={{ color:'#d08770', fontSize:'11px', margin:0, lineHeight:1.5 }}>
+                      Exempt-plate visibility is unavailable: the resident counts it compares against could not be read in full.
+                      The section is hidden rather than shown with thresholds derived from partial counts, which would flag properties that are fine.
+                    </p>
+                  </div>
+                )}
                 {adminAnalytics.exemptReport && adminAnalytics.exemptReport.length > 0 && (
                   <div style={{ background:'#161b26', border:'1px solid #2a2f3d', borderRadius:'10px', padding:'14px', marginTop:'14px' }}>
                     <p style={{ color:'#C9A227', fontWeight:'bold', fontSize:'11px', textTransform:'uppercase', letterSpacing:'0.06em', margin:'0 0 4px' }}>

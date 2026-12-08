@@ -606,7 +606,13 @@ export default function ManagerPortal() {
   //    Loaded once on tab activation.
   useEffect(() => {
     if (activeTab !== 'spaces' || !manager) return
-    fetchActiveResidentsAtProperty(supabase, manager.name).then(setSpacesResidents)
+    fetchActiveResidentsAtProperty(supabase, manager.name)
+      .then(setSpacesResidents)
+      // The helper THROWS when it cannot confirm it read every
+      // resident. Without this catch that becomes an unhandled
+      // rejection and the picker just stays empty — a resident
+      // who cannot be assigned a space, with nothing said.
+      .catch(e => { console.error('[spaces residents] load failed', e); setSpacesResidents([]) })
   }, [activeTab, manager])
   useEffect(() => {
     if (manager) {
@@ -832,7 +838,13 @@ export default function ManagerPortal() {
     // Commit 2 RLS. space_residents ties fetched once we know the space
     // IDs (one more batch).
     const [spacesRes, gaList, spaceReqsRes, pendingGuestRes] = await Promise.all([
-      supabase.from('spaces').select('id, label, type, status, is_active, assigned_to_resident_email, property, designated_vehicle_id').ilike('property', property),
+      // Esperanza holds 267 spaces; this is the grid a manager assigns
+      // from, so a space missing from it cannot be assigned at all.
+      pageAll<Record<string, any>>((from, to) =>
+        supabase.from('spaces')
+          .select('id, label, type, status, is_active, assigned_to_resident_email, property, designated_vehicle_id', { count: 'exact' })
+          .ilike('property', property)
+          .range(from, to)),
       fetchActiveGuestAuths(supabase, { property }),
       // Slice 3.5 — correct columns. Actual schema has no requested_space_id
       // / requested_space_label (resident submits generically; PM picks the
@@ -858,7 +870,16 @@ export default function ManagerPortal() {
     // the roommate-shared space (assigned_to_resident_email = NULL by
     // v1.1 design) as unassigned for the roommate. Making the ties
     // fetch part of the atomic setState eliminates the window.
-    const spaces = (spacesRes.data ?? []) as CrmSpace[]
+    if (spacesRes.error || spacesRes.incomplete) {
+      console.error('[Manager CRM spaces] not complete —', {
+        property, rows: spacesRes.rows.length, expected: spacesRes.expected, error: spacesRes.error,
+      })
+      // Prior state preserved. A partial grid is worse than a stale one:
+      // the roommate-tie fallback below reasons about which spaces are
+      // assigned, and a missing space reads as a space that is not there.
+      return
+    }
+    const spaces = spacesRes.rows as unknown as CrmSpace[]
     let ties: CrmSpaceResidentTie[] = []
     if (spaces.length > 0) {
       const spaceIds = spaces.map(s => s.id)

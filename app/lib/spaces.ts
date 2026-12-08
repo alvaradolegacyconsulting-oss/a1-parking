@@ -23,6 +23,7 @@
 //     fetchSpacesList with explicit pageSize.
 
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { pageAll } from './paged-read'
 
 // ── Type taxonomy ───────────────────────────────────────────────────
 
@@ -275,11 +276,23 @@ export async function fetchOccupancyDashboard(
   // space; we group client-side because the result set is small (typically
   // ≤ 6 types × 4 statuses = 24 rows even at scale; no need for a GROUP BY
   // RPC). Filters is_active=TRUE to exclude decommissioned (history-only).
-  const { data: aggRows } = await supabase
-    .from('spaces')
-    .select('type, status')
-    .ilike('property', property)
-    .eq('is_active', true)
+  // The comment above says the result set is small because it imagined
+  // a GROUP BY; it is one row per active SPACE, not per (type, status).
+  // Esperanza has 267. Paged and asserted so the occupancy dashboard
+  // cannot quietly report a smaller portfolio than exists.
+  const aggRead = await pageAll<{ type: string | null; status: string | null }>((from, to) =>
+    supabase.from('spaces')
+      .select('type, status', { count: 'exact' })
+      .ilike('property', property)
+      .eq('is_active', true)
+      .range(from, to))
+  if (aggRead.error || aggRead.incomplete) {
+    console.error('[spaces occupancy] not complete —', {
+      property, rows: aggRead.rows.length, expected: aggRead.expected, error: aggRead.error,
+    })
+    throw new Error('The space list could not be read in full, so occupancy cannot be reported.')
+  }
+  const aggRows = aggRead.rows
 
   const byType = SPACE_TYPES.reduce((acc, t) => {
     acc[t] = { total: 0, assigned: 0, available: 0 }
@@ -591,12 +604,23 @@ export async function fetchActiveResidentsAtProperty(
   supabase: SupabaseClient,
   property: string,
 ): Promise<ResidentOption[]> {
-  const { data } = await supabase
-    .from('residents')
-    .select('email, name, unit')
-    .ilike('property', property)
-    .eq('is_active', true)
-    .order('unit')
+  // 🔴 FEEDS RESIDENT PICKERS. A resident missing from this list cannot
+  // be assigned a space at all, and the dropdown gives no sign anyone
+  // is absent. Nantucket is at 298 against the 1,000-row cap.
+  const read = await pageAll<{ email: string | null; name: string | null; unit: string | null }>((from, to) =>
+    supabase.from('residents')
+      .select('email, name, unit', { count: 'exact' })
+      .ilike('property', property)
+      .eq('is_active', true)
+      .order('unit')
+      .range(from, to))
+  if (read.error || read.incomplete) {
+    console.error('[fetchActiveResidentsAtProperty] not complete —', {
+      property, rows: read.rows.length, expected: read.expected, error: read.error,
+    })
+    throw new Error('The resident list could not be read in full.')
+  }
+  const data = read.rows
   return (data ?? []).map(r => ({
     email:     (r.email ?? '').toLowerCase(),
     name:      r.name ?? '',
