@@ -448,8 +448,15 @@ async function main() {
       'fetchUsers pages with .range() and refuses on all.length !== count (6a8e55d)'],
     ['app/api/admin/property-active/route.ts|user_roles|role', 'sanctioned',
       'asks for count: exact and refuses a short read before building the cascade plan (6a8e55d)'],
-    ['app/manager/page.tsx|residents|property', 'finding',
-      'fetchResidents is .select(*).ilike(property) with no count and no assertion — the Footprint bug’s sibling'],
+    // 🔴 REPOINT THIS WHEN THE SITE IT NAMES GETS FIXED, and expect the
+    // gate to fail the moment you do. The first pin named
+    // app/manager/page.tsx fetchResidents; fixing it in a3fc5a0 turned
+    // this check red, which is the pin working — a calibration case is
+    // only worth having if it refuses to drift quietly. Any site still
+    // on the baseline will do; it exists to catch the classifier
+    // getting LOOSER, which once sanctioned ten real findings at once.
+    ['app/manager/mobile/page.tsx|residents|property,status', 'finding',
+      'the mobile resident list is .select(...).eq(property).eq(status) with no count and no assertion'],
   ]
   for (const [triple, want, why] of CALIB) {
     const isFinding = foundTriples.has(triple)
