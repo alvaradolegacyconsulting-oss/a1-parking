@@ -1,7 +1,7 @@
 {
-  "recorded_at": "2026-12-08T17:39:57.389Z",
+  "recorded_at": "2026-12-08T17:43:25.555Z",
   "note": "Known reads that cannot confirm completeness. MUST ONLY SHRINK. Not permission — an inventory of debt.",
-  "count": 28,
+  "count": 21,
   "sites": [
     {
       "key": "app/admin/page.tsx|residents|is_active|0",
@@ -74,17 +74,6 @@
       "kind": "unbounded"
     },
     {
-      "key": "app/lib/manager-crm-writes.ts|vehicles|unit,property,status|0",
-      "where": "app/lib/manager-crm-writes.ts:375",
-      "table": "vehicles",
-      "cols": [
-        "unit",
-        "property",
-        "status"
-      ],
-      "kind": "unbounded"
-    },
-    {
       "key": "app/lib/manager-crm-writes.ts|residents|property,is_active|0",
       "where": "app/lib/manager-crm-writes.ts:984",
       "table": "residents",
@@ -101,15 +90,6 @@
       "cols": [
         "property",
         "is_active"
-      ],
-      "kind": "unbounded"
-    },
-    {
-      "key": "app/lib/spaces.ts|spaces|property|0",
-      "where": "app/lib/spaces.ts:353",
-      "table": "spaces",
-      "cols": [
-        "property"
       ],
       "kind": "unbounded"
     },
@@ -165,26 +145,6 @@
       "kind": "unbounded"
     },
     {
-      "key": "app/manager/mobile/page.tsx|vehicles|property,unit|0",
-      "where": "app/manager/mobile/page.tsx:395",
-      "table": "vehicles",
-      "cols": [
-        "property",
-        "unit"
-      ],
-      "kind": "unbounded"
-    },
-    {
-      "key": "app/manager/mobile/page.tsx|residents|property,unit|0",
-      "where": "app/manager/mobile/page.tsx:412",
-      "table": "residents",
-      "cols": [
-        "property",
-        "unit"
-      ],
-      "kind": "unbounded"
-    },
-    {
       "key": "app/manager/page.tsx|spaces|property|0",
       "where": "app/manager/page.tsx:829",
       "table": "spaces",
@@ -215,44 +175,12 @@
       "kind": "unbounded"
     },
     {
-      "key": "app/manager/page.tsx|residents|unit,property,is_active|0",
-      "where": "app/manager/page.tsx:2730",
-      "table": "residents",
-      "cols": [
-        "unit",
-        "property",
-        "is_active"
-      ],
-      "kind": "unbounded"
-    },
-    {
-      "key": "app/manager/page.tsx|vehicles|unit,property,is_active|1",
-      "where": "app/manager/page.tsx:3839",
-      "table": "vehicles",
-      "cols": [
-        "unit",
-        "property",
-        "is_active"
-      ],
-      "kind": "unbounded"
-    },
-    {
       "key": "app/resident/page.tsx|visitor_passes|property,created_at|0",
       "where": "app/resident/page.tsx:241",
       "table": "visitor_passes",
       "cols": [
         "property",
         "created_at"
-      ],
-      "kind": "unbounded"
-    },
-    {
-      "key": "app/resident/page.tsx|vehicles|unit,property|0",
-      "where": "app/resident/page.tsx:471",
-      "table": "vehicles",
-      "cols": [
-        "unit",
-        "property"
       ],
       "kind": "unbounded"
     },

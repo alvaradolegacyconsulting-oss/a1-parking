@@ -415,6 +415,34 @@ async function main() {
       const asksForCount = /count:\s*['"]exact['"]/.test(ch) || /\.range\(/.test(ch)
       if (asksForCount && assertsCompleteness(enclosingBlock(src, m.index))) { sanctioned++; continue }
       if (cols.some(c => STRUCTURAL[c])) { sanctioned++; continue }
+      // 🔴 A PAIR, NEVER `unit` ALONE. Unit numbers repeat across
+      // properties, so `unit` by itself bounds nothing; `unit` AND
+      // `property` together bound to one apartment's occupants.
+      // Measured 2026-12-08 across all 1,384 residents and 2,312
+      // vehicles: the worst (property, unit) pair holds 5 residents and
+      // 14 vehicles, and 0 rows have a blank unit. That is a bound set
+      // by how many people and cars fit in a flat — it does not grow
+      // when A1 adds a property, which is the whole distinction this
+      // gate turns on.
+      if (cols.includes('unit') && (cols.includes('property') || cols.includes('property_id'))) {
+        sanctioned++; continue
+      }
+      // 🔴 A QUERY BUILT UP THROUGH REASSIGNMENT. `let q = supabase
+      // .from('spaces').select(...)` then `q = q.eq(...)` and finally
+      // `q = q.range(...)` is one query, but the chain parser stops at
+      // the first statement and cannot see the window applied 40 lines
+      // later. app/lib/spaces.ts listSpaces is exactly this and it is a
+      // deliberately paginated list with page and pageSize arguments —
+      // correct code, and leaving it on the debt baseline would be the
+      // same error as flagging fetchUsers.
+      const decl = src.slice(Math.max(0, m.index - 200), m.index)
+        .match(/(?:const|let)\s+([\w$]+)\s*(?::[^=]+)?=\s*[\w$.]*\s*$/)
+      if (decl) {
+        const v = decl[1]
+        const block = enclosingBlock(src, m.index)
+        const staged = new RegExp(`\\b${v}\\s*=\\s*${v}\\s*[\\s\\S]{0,400}?\\.(range|limit)\\(`)
+        if (staged.test(block)) { sanctioned++; continue }
+      }
 
       found.push({ key: fk, where, table, cols, kind: 'unbounded' })
     }
