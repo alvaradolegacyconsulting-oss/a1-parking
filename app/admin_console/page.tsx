@@ -20,6 +20,7 @@ import { useState, useEffect, useRef } from 'react'
 import ImportQueue from './ImportQueue'
 import { useSearchParams, useRouter } from 'next/navigation'
 import { supabase } from '../supabase'
+import { pageAll } from '../lib/paged-read'
 
 type Tab = 'console' | 'properties' | 'onboarding' | 'imports' | 'system'
 
@@ -147,17 +148,57 @@ interface PmPropertyPermit {
 // verified 2026-07-20 via pg_policies query). No RPC surface added.
 //
 // All counts is_active-agnostic — a suspended resident is still on
-// the books per the deactivation model. Login gap =
-// residents_full − resident_role_logins; large gap signals low
-// adoption (people entered but never registered).
+// the books per the deactivation model, and the panel now says so on
+// the tile rather than leaving the reader to assume otherwise.
+//
+// 🔴 ADOPTION IS NOT MEASURED FROM user_roles. See FootprintLogins:
+// the gap is residents_on_file − accounts_created, where
+// accounts_created comes from auth.users through
+// /api/admin/footprint-logins.
 interface FootprintCounts {
   residents:              number   // full footprint (residents table)
-  resident_role_logins:   number   // user_roles.role='resident' subset — login coverage
+  /* 🔴 NO resident_role_logins FIELD, DELIBERATELY. It counted
+   * user_roles rows with role='resident' and the tile called it
+   * "Resident logins". Bulk import creates that row at UPLOAD time,
+   * before the person has an account: for A1 on 2026-12-08, 714 of
+   * 1,281 had no auth user at all. Removed rather than left unrendered,
+   * because its error could still blank every tile in the panel for a
+   * number nothing displayed. The honest numbers are in
+   * FootprintLogins, from the Admin API. */
   managers:               number
   leasing_agents:         number
   company_admins:         number
   drivers:                number   // full footprint (drivers table)
   by_property:            Array<{ property: string; residents: number }>
+}
+
+/**
+ * The auth-side truth, from /api/admin/footprint-logins.
+ *
+ * Separate from FootprintCounts and separately nullable: it is a second
+ * request that can fail on its own, and when it does the panel says so
+ * rather than falling back to the role-row count that caused this.
+ */
+interface FootprintLogins {
+  role_rows:        number
+  accounts_created: number
+  ever_signed_in:   number
+}
+
+/**
+ * Every resident's property for one company, or an honest "incomplete".
+ *
+ * Shaped to drop into the Footprint Promise.all in place of the single
+ * unpaged read it replaces: same `.error` field the collector already
+ * checks, plus `.incomplete` and `.rows`.
+ */
+async function pageAllResidentProperties(company: string) {
+  const r = await pageAll<{ property: string | null }>((from, to) =>
+    supabase.from('residents')
+      .select('property', { count: 'exact' })
+      .eq('company', company)
+      .range(from, to))
+  return { rows: r.rows, error: r.error, incomplete: r.incomplete, expected: r.expected }
 }
 
 // B228 Phase 4 — platform_settings row shape (subset the console cares
@@ -253,6 +294,8 @@ export default function AdminConsolePage() {
   const [footprintError,    setFootprintError]    = useState<string | null>(null)
   const [footprintExpanded, setFootprintExpanded] = useState(false)
   const [byPropExpanded,    setByPropExpanded]    = useState(false)
+  const [fpLogins,          setFpLogins]          = useState<FootprintLogins | null>(null)
+  const [fpLoginsFailed,    setFpLoginsFailed]    = useState(false)
   const [costRates, setCostRates] = useState<{ plate_read_usd: number; vin_lookup_usd: number }>({ plate_read_usd: 0.012, vin_lookup_usd: 0.05 })
   const [acking, setAcking] = useState<string | null>(null)
   // B228 Phase 3 — deactivate-subscriber state
@@ -782,6 +825,8 @@ export default function AdminConsolePage() {
     setFootprint(null)
     setFootprintError(null)
     setFootprintExpanded(false)
+    setFpLogins(null)
+    setFpLoginsFailed(false)
     setByPropExpanded(false)
     const { data, error } = await supabase
       .from('companies')
@@ -825,14 +870,10 @@ export default function AdminConsolePage() {
     // retry chip. Drawer contact/billing/state content unaffected.
     try {
       const name = detail.name
-      const [resRes, resLoginRes, mgrRes, laRes, caRes, drvRes, byPropRes] = await Promise.all([
+      const [resRes, mgrRes, laRes, caRes, drvRes, byPropRes] = await Promise.all([
         supabase.from('residents')
           .select('id', { count: 'exact', head: true })
           .eq('company', name),
-        supabase.from('user_roles')
-          .select('id', { count: 'exact', head: true })
-          .eq('company', name)
-          .eq('role', 'resident'),
         supabase.from('user_roles')
           .select('id', { count: 'exact', head: true })
           .eq('company', name)
@@ -848,24 +889,41 @@ export default function AdminConsolePage() {
         supabase.from('drivers')
           .select('id', { count: 'exact', head: true })
           .eq('company', name),
-        // Per-property residents — one row per property, count-agg. Small
-        // payload (property name + count; a 30-property subscriber = 30
-        // rows). Client-side groupBy via manual reduce because Supabase
-        // JS doesn't expose GROUP BY; fetch minimal rows and aggregate.
-        supabase.from('residents')
-          .select('property')
-          .eq('company', name),
+        // Per-property residents, PAGED AND COUNT-ASSERTED.
+        //
+        // 🔴 THIS READ WAS `.select('property').eq('company', name)` AND
+        // IT WAS TRUNCATING A1's PANEL EVERY TIME IT OPENED. PostgREST
+        // answers at most 1,000 rows with no error; A1 has 1,311
+        // residents, and the company filter removes 65 of them. The
+        // reduce below then counted what arrived, so the breakdown was a
+        // distribution of the first 1,000 rows in PHYSICAL order and
+        // summed to exactly 1,000. Measured 2026-12-08: Orleans showed
+        // 1 against 278 on file, Alden 274 against 290, Nantucket 284
+        // against 297 — 311 residents missing, and four of seven
+        // properties close enough to pass a spot-check.
+        //
+        // A filter is not a bound. `.eq('company', …)` looked like
+        // narrowing to verify:readcap and to me; its selectivity is a
+        // fact about A1's data, not about this code, and A1 is 95% of
+        // the table.
+        pageAllResidentProperties(name),
       ])
       // Collect any per-request errors — treat any non-null as failure
       // (fail-safe: partial counts would mislead more than "unavailable").
-      const err = resRes.error ?? resLoginRes.error ?? mgrRes.error
+      const err = resRes.error ?? mgrRes.error
                  ?? laRes.error ?? caRes.error ?? drvRes.error ?? byPropRes.error
       if (err) {
         setFootprintError(err.message)
+      } else if (byPropRes.incomplete) {
+        // 🔴 A BREAKDOWN THAT CANNOT CONFIRM IT IS COMPLETE IS NOT SHOWN.
+        // The whole defect was a smaller number presented as the truth,
+        // so the failure mode here is the unavailable-plus-retry chip —
+        // never a partial distribution.
+        setFootprintError('Resident breakdown could not be read completely.')
       } else {
         // Client-side groupBy for by_property (no GROUP BY over PostgREST).
         const byPropMap = new Map<string, number>()
-        for (const r of (byPropRes.data ?? []) as Array<{ property: string | null }>) {
+        for (const r of byPropRes.rows) {
           const key = r.property ?? '(no property)'
           byPropMap.set(key, (byPropMap.get(key) ?? 0) + 1)
         }
@@ -874,7 +932,6 @@ export default function AdminConsolePage() {
           .sort((a, b) => b.residents - a.residents)
         setFootprint({
           residents:            resRes.count ?? 0,
-          resident_role_logins: resLoginRes.count ?? 0,
           managers:             mgrRes.count ?? 0,
           leasing_agents:       laRes.count ?? 0,
           company_admins:       caRes.count ?? 0,
@@ -884,6 +941,33 @@ export default function AdminConsolePage() {
       }
     } catch (e) {
       setFootprintError(e instanceof Error ? e.message : String(e))
+    }
+
+    // ── the auth-side truth, its own request ──────────────────────────
+    // Deliberately NOT in the Promise.all above: it crosses into the
+    // Admin API through a server route, so it fails for different
+    // reasons, and a role-count failure must not blank the footprint
+    // tiles or the reverse. When it fails the tile says so instead of
+    // falling back to the role-row count, which is the number that
+    // caused this.
+    try {
+      const r = await fetch('/api/admin/footprint-logins', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ company: detail.name }),
+      })
+      const j = await r.json().catch(() => null)
+      if (r.ok && j?.ok === true) {
+        setFpLogins({
+          role_rows:        Number(j.role_rows ?? 0),
+          accounts_created: Number(j.accounts_created ?? 0),
+          ever_signed_in:   Number(j.ever_signed_in ?? 0),
+        })
+      } else {
+        setFpLoginsFailed(true)
+      }
+    } catch {
+      setFpLoginsFailed(true)
     }
   }
 
@@ -2000,9 +2084,24 @@ export default function AdminConsolePage() {
                           <FootprintCell label="Drivers"         value={footprint.drivers} />
                         </div>
 
-                        {/* Resident login gap indicator — footprint minus role-logins.
-                            "128 residents on the books, only 42 registered" is a real
-                            adoption signal Jose called out. Zero-safe: divisor guarded. */}
+                        {/* Resident adoption.
+
+                            🔴 THIS USED TO READ "Resident logins: 1281 / 1311 ·
+                            30 without a login" and every number in it was the
+                            wrong number. `resident_role_logins` counts
+                            user_roles rows with role='resident', which bulk
+                            import creates at UPLOAD time — before the person
+                            has an account. Measured for A1 on 2026-12-08: of
+                            1,281 such rows, 714 had no auth user at all, 567
+                            had one, and 503 had ever signed in. So the tile
+                            overstated accounts by 2.3× and reported the
+                            adoption gap as 30 where it was 744.
+
+                            Three numbers now, because they answer three
+                            different questions and conflating any two is how
+                            the old tile went wrong. "Records on file" is
+                            is_active-agnostic per the deactivation model, and
+                            says so. */}
                         {footprint.residents > 0 && (
                           <div style={{
                             background: 'rgba(201,162,39,0.06)',
@@ -2013,13 +2112,39 @@ export default function AdminConsolePage() {
                             color: '#aaa',
                             marginBottom: 8,
                           }}>
-                            <span style={{ color: '#888' }}>Resident logins: </span>
-                            <span style={{ color: 'white', fontWeight: 'bold' }}>{footprint.resident_role_logins}</span>
-                            <span style={{ color: '#666' }}> / {footprint.residents}</span>
-                            {(footprint.residents - footprint.resident_role_logins) > 0 && (
-                              <span style={{ color: '#888', marginLeft: 8 }}>
-                                · {footprint.residents - footprint.resident_role_logins} without a login
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '2px 14px' }}>
+                              <span>
+                                <span style={{ color: '#888' }}>Resident records on file: </span>
+                                <span style={{ color: 'white', fontWeight: 'bold' }}>{footprint.residents}</span>
                               </span>
+                              {fpLogins !== null ? (
+                                <>
+                                  <span>
+                                    <span style={{ color: '#888' }}>Accounts created: </span>
+                                    <span style={{ color: 'white', fontWeight: 'bold' }}>{fpLogins.accounts_created}</span>
+                                  </span>
+                                  <span>
+                                    <span style={{ color: '#888' }}>Ever signed in: </span>
+                                    <span style={{ color: 'white', fontWeight: 'bold' }}>{fpLogins.ever_signed_in}</span>
+                                  </span>
+                                </>
+                              ) : fpLoginsFailed ? (
+                                /* Never fall back to the role-row count: that
+                                   number reading as a login count is the whole
+                                   defect. */
+                                <span style={{ color: '#888', fontStyle: 'italic' }}>Account and sign-in counts unavailable.</span>
+                              ) : (
+                                <span style={{ color: '#555', fontStyle: 'italic' }}>Reading accounts…</span>
+                              )}
+                            </div>
+                            {fpLogins !== null && (
+                              <div style={{ color: '#666', fontSize: 10, marginTop: 3 }}>
+                                {footprint.residents - fpLogins.accounts_created > 0
+                                  ? `${footprint.residents - fpLogins.accounts_created} with no account yet`
+                                  : 'Every resident record has an account'}
+                                {' · '}records on file include deactivated residents
+                                {' · '}sign-ins are lifetime, not recent
+                              </div>
                             )}
                           </div>
                         )}
