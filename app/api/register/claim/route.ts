@@ -3,6 +3,7 @@ import { inviteOrigin } from '../../../lib/invite-origin'
 import { createSupabaseServiceClient } from '../../../lib/supabase-admin'
 import { verifyTurnstile } from '../../../lib/turnstile-verify'
 import { guardEmail } from '../../../lib/email-guard'
+import { escapeIlikeValue } from '../../../lib/supabase-query-escape'
 
 // ════════════════════════════════════════════════════════════════════
 // Phase B.1 — the claim step
@@ -122,6 +123,12 @@ type ClaimOutcome =
   | 'staff_role'
   | 'no_match'
   | 'residents_read_failed'
+  // 🔴 A PARTIAL READ IS NOT AN ANSWER (2026-12-07). Distinct from
+  // no_match on purpose: no_match says "there is no such record", and
+  // this says "we did not see the whole table, so we cannot tell."
+  // Collapsing the two is the bug that cost 277 Orleans residents their
+  // setup link for a day. See the residents read below.
+  | 'residents_read_truncated'
   | 'roles_read_failed'
   | 'auth_lookup_failed'
   | 'role_row_failed'
@@ -187,14 +194,54 @@ export async function POST(req: NextRequest) {
   const norm = (v: unknown) => String(v ?? '').trim().toLowerCase()
 
   // ── is there a live record for this address AT THIS PROPERTY? ────
-  // Matched in Node on lower(trim(...)) rather than with ILIKE: there
-  // is no pattern side to escape, and `_` is a LIKE wildcard that
-  // guardEmail does NOT block and is ordinary in real addresses.
-  const { data: residents, error: resErr } = await db
-    .from('residents').select('id, email, name, unit, property, company, is_active, status')
+  //
+  // 🔴 NARROWED ON EMAIL, AND THE READ IS COUNT-ASSERTED (2026-12-07).
+  // THE INCIDENT: this was an UNFILTERED full-table select, matched in
+  // Node. PostgREST caps an unfiltered select at 1,000 rows and
+  // `residents` had grown to 1,376, so the route silently received 1,000
+  // and never saw the other 376. Truncation is in PHYSICAL order, so the
+  // rows dropped are the most recently inserted — i.e. the newest bulk
+  // batch. Orleans at Fannin Station (batch 76, loaded the evening
+  // before) was 0 of 277 visible, and every resident who followed their
+  // setup link got `no_match`: the same answer a stranger gets. Alden
+  // (62) and Nantucket (20) were partially affected and nobody noticed,
+  // because most of each batch happened to fall inside the window.
+  // 359 of 1,262 active residents could not claim.
+  //
+  // WHY EMAIL AND NOT PROPERTY. Narrowing on property would also work
+  // today (278 rows), but it scales with the property and would break
+  // again at a 1,000-resident property. Email narrows to at most 4 rows
+  // — the most any one address holds — so the read size no longer
+  // depends on how big A1 gets. It also leaves the PROPERTY comparison
+  // in Node on lower(trim(...)), which matters because `property`
+  // arrives from a hand-typed QR link and ILIKE is whitespace-strict;
+  // the tolerant comparison stays where the tolerant input is.
+  //
+  // 🔴 escapeIlikeValue IS LOAD-BEARING, not decoration. `_` is a LIKE
+  // wildcard, guardEmail does NOT block it, and it is ordinary in real
+  // addresses — 44 on file today. Unescaped, `a_b@x.com` would also
+  // match `aXb@x.com`, which on this endpoint means matching a DIFFERENT
+  // person's record. ILIKE still gives the case-insensitivity the old
+  // Node-side lower() provided.
+  const { data: residents, error: resErr, count: residentsCount } = await db
+    .from('residents')
+    .select('id, email, name, unit, property, company, is_active, status', { count: 'exact' })
+    .ilike('email', escapeIlikeValue(email))
   if (resErr) {
     console.error('[register/claim] residents read failed:', resErr)
     return done(db, t0, 'residents_read_failed', { email, property, ip: remoteIp })
+  }
+  // 🔴 THE ASSERTION THAT MAKES THE ABOVE UNREPEATABLE. A short read must
+  // never fall through to the matcher, because a matcher over part of the
+  // table answers "no such record" when the truth is "we did not look at
+  // all of it". Fail loud and audited instead; the response body is still
+  // SAME_ANSWER, so the caller learns nothing either way.
+  const rowsRead = (residents ?? []).length
+  if (residentsCount !== null && rowsRead !== residentsCount) {
+    console.error('[register/claim] residents read TRUNCATED —', rowsRead, 'of', residentsCount)
+    return done(db, t0, 'residents_read_truncated', {
+      email, property, ip: remoteIp, rows_read: rowsRead, rows_expected: residentsCount,
+    })
   }
   const match = (residents ?? []).find(r =>
     norm(r.email) === email && norm(r.property) === norm(property)
@@ -210,8 +257,17 @@ export async function POST(req: NextRequest) {
   // impossible anyway under user_roles_lower_email_uidx, so the attempt
   // would either fail or shadow a staff identity. Refused with the
   // identical answer.
+  // escapeIlikeValue (2026-12-07): same lookup, same wildcard exposure as
+  // the residents read above. Unescaped, a record whose address contains
+  // `_` would be checked for staff authority against a PATTERN, so
+  // `a_b@x.com` would pull in `aXb@x.com`'s roles too — refusing a
+  // legitimate claim as `staff_role` on a different person's role, or
+  // missing one. Latent rather than live: 44 addresses on file contain
+  // `_` and 0 collide today. Fixed with the incident because it is the
+  // same mistake in the same file.
   const { data: anyRole, error: roleErr } = await db
-    .from('user_roles').select('role').ilike('email', match.email as string)
+    .from('user_roles').select('role')
+    .ilike('email', escapeIlikeValue(match.email as string))
   if (roleErr) {
     console.error('[register/claim] user_roles read failed:', roleErr)
     return done(db, t0, 'roles_read_failed', { email, property, ip: remoteIp })
