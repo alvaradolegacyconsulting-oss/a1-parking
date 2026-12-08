@@ -2,6 +2,7 @@ import 'server-only'
 import * as React from 'react'
 import { render } from '@react-email/components'
 import { createSupabaseServiceClient } from './supabase-admin'
+import { pageAll } from './paged-read'
 import { sendEmail } from './resend-client'
 import { TIER_DISPLAY_NAME, type TierType } from './tier-config'
 import { DunningDay0 } from '../emails/DunningDay0'
@@ -105,18 +106,30 @@ export interface SendStageResult {
 
 export async function resolveRecipients(companyName: string): Promise<string[]> {
   const supabase = createSupabaseServiceClient()
-  const { data: rows, error } = await supabase
-    .from('user_roles')
-    .select('email')
-    .eq('role', 'company_admin')
-    .ilike('company', companyName)
+  // 🔴 COUNT-ASSERTED, THOUGH THE ROLE FILTER ALREADY BOUNDS IT.
+  // `role='company_admin'` keeps this at 2 rows for A1 today, so it does
+  // not truncate — measured 2026-12-08. It is asserted anyway because
+  // this is a SEND path and the failure is silent on both ends: a
+  // recipient missing from the read gets no dunning email, and the
+  // module's own contract is to return [] on failure, so "nobody was
+  // billed-past-due" and "we could not find out who to tell" arrive at
+  // the caller as the same empty array.
+  const read = await pageAll<{ email: string | null }>((from, to) =>
+    supabase
+      .from('user_roles')
+      .select('email', { count: 'exact' })
+      .eq('role', 'company_admin')
+      .ilike('company', companyName)
+      .range(from, to))
 
-  if (error || !rows) {
+  if (read.error || read.incomplete) {
     console.error('[dunning-emails] resolveRecipients failed', {
-      companyName, error: error?.message ?? 'no data',
+      companyName,
+      error: read.error?.message ?? (read.incomplete ? `incomplete: ${read.rows.length} of ${read.expected}` : 'no data'),
     })
     return []
   }
+  const rows = read.rows
 
   const seen = new Set<string>()
   const deduped: string[] = []

@@ -7,6 +7,7 @@ import { assignPropertyToDrivers } from '../lib/driver-property-assign'
 import CaPlateActivityTab from '../components/CaPlateActivityTab'
 import SupportContact from '../components/SupportContact'
 import { QRLinkAffordance } from '../components/QRLinkAffordance'
+import { pageAll } from '../lib/paged-read'
 import { printQRSign, buildQRCardHtml } from '../lib/qr-print'
 import { showClaimFlyer, claimFlyerUrl } from '../lib/claim-flyer'
 import { promptDeactivatePropertyConfirm } from '../lib/deactivate-property-guard'
@@ -400,6 +401,20 @@ export default function CompanyAdminPortal() {
   }, [activeTab, selectedPropertyId])
 
   const [companyUsers, setCompanyUsers] = useState<any[]>([])
+  /**
+   * The company user list could not be confirmed complete.
+   *
+   * 🔴 NOT COSMETIC. companyUsers feeds the Users section's manager and
+   * leasing-agent lists (:7560) and the per-property "assigned managers"
+   * derivation (:6688). Measured 2026-12-08: the read returned 1,000 of
+   * A1's 1,308 rows, and because it is `.order('email')` the cut is
+   * ALPHABETICAL — so 2 of 21 managers were simply absent. A manager who
+   * does not render cannot be edited, deactivated, or have their approve
+   * permission changed, and a property whose only manager sits in the
+   * missing tail reads as unstaffed. An empty list is not allowed to
+   * stand in for a short one.
+   */
+  const [companyUsersIncomplete, setCompanyUsersIncomplete] = useState(false)
   const [resetPwTarget, setResetPwTarget] = useState<string | null>(null)
   const [resetPwForm, setResetPwForm] = useState({ newPw: '', confirmPw: '' })
   const [resetPwMsg, setResetPwMsg] = useState('')
@@ -1139,12 +1154,37 @@ export default function CompanyAdminPortal() {
 
   async function fetchCompanyUsers() {
     if (!role?.company) return
-    const { data, error } = await supabase.from('user_roles').select('*').ilike('company', role.company).neq('role', 'admin').order('email')
-    if (error) {
-      console.error('[CA fetchCompanyUsers] failed', { company: role.company, error })
+    // 🔴 PAGED AND COUNT-ASSERTED. This was one unpaged read, and A1 has
+    // 1,308 matching rows against PostgREST's 1,000-row ceiling — which
+    // raises no error. `.ilike('company', …)` looked like narrowing but
+    // A1 is effectively the whole table; a filter's selectivity is a
+    // fact about the data, not about this code.
+    const read = await pageAll<Record<string, unknown>>((from, to) =>
+      supabase.from('user_roles')
+        .select('*', { count: 'exact' })
+        .ilike('company', escapeIlikeValue(role.company))
+        .neq('role', 'admin')
+        .order('email')
+        .range(from, to))
+    if (read.error) {
+      console.error('[CA fetchCompanyUsers] failed', { company: role.company, error: read.error })
       setCompanyUsers([])
+      setCompanyUsersIncomplete(true)
+      setUserMsg('The user list could not be loaded. Nothing below is reliable — refresh.')
       return
     }
+    if (read.incomplete) {
+      // Refusing to render beats rendering 1,000 of 1,308 as if it were
+      // everyone. The old behaviour showed a complete-looking list that
+      // was missing two managers.
+      console.error('[CA fetchCompanyUsers] INCOMPLETE —', read.rows.length, 'of', read.expected)
+      setCompanyUsers([])
+      setCompanyUsersIncomplete(true)
+      setUserMsg(`The user list is incomplete (${read.rows.length} of ${read.expected ?? '?'}). Refresh — do not rely on someone being absent from this list.`)
+      return
+    }
+    setCompanyUsersIncomplete(false)
+    const data = read.rows as any[]
     setCompanyUsers(data || [])
 
     // B144 (B66.5 c4.3): fetch activation status for driver + resident
@@ -6935,9 +6975,22 @@ export default function CompanyAdminPortal() {
                           {/* Assigned managers */}
                           <div style={{ marginBottom:'14px' }}>
                             <p style={{ color:'#C9A227', fontSize:'10.5px', textTransform:'uppercase', letterSpacing:'0.08em', margin:'0 0 6px', fontWeight:'bold' }}>
-                              Assigned managers <span style={{ color:'#555', fontSize:'10.5px', textTransform:'none', letterSpacing:'normal' }}>({assignedManagers.length})</span>
+                              Assigned managers <span style={{ color:'#555', fontSize:'10.5px', textTransform:'none', letterSpacing:'normal' }}>({companyUsersIncomplete ? '—' : assignedManagers.length})</span>
                             </p>
-                            {assignedManagers.length === 0 ? (
+                            {/* 🔴 "None" AND "COULD NOT DETERMINE" ARE DIFFERENT
+                                ANSWERS. assignedManagers is derived by filtering
+                                companyUsers, so a short read of that list renders
+                                here as a confident "No managers assigned to this
+                                property." Measured 2026-12-08: the read returned
+                                1,000 of A1's 1,308 user_roles rows ordered by
+                                email, so 2 of 21 managers were missing — and a
+                                property staffed only by one of those two would
+                                have read as unstaffed. */}
+                            {companyUsersIncomplete ? (
+                              <p style={{ color:'#d08770', fontSize:'12px', margin:'0' }}>
+                                The user list could not be read in full, so assignments for this property cannot be shown. Refresh.
+                              </p>
+                            ) : assignedManagers.length === 0 ? (
                               <p style={{ color:'#555', fontSize:'12px', margin:'0' }}>No managers assigned to this property.</p>
                             ) : (
                               <div style={{ display:'flex', flexDirection:'column', gap:'4px' }}>

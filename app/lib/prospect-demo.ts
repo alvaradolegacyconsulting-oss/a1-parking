@@ -1,5 +1,6 @@
 import 'server-only'
 import { createSupabaseServiceClient } from './supabase-admin'
+import { pageAll } from './paged-read'
 import crypto from 'crypto'
 
 // ════════════════════════════════════════════════════════════════════
@@ -373,8 +374,23 @@ export async function endProspectDemo(propertyId: number, endedBy: string): Prom
   // The scoped login(s): any user_roles row whose scope is exactly this
   // one property. A shared account scoped to several properties is NOT
   // a prospect login and must survive.
-  const roles = await db.from('user_roles').select('email, property').eq('company', co.data.name)
-  const mine = (roles.data ?? []).filter((r: { property: unknown }) =>
+  // 🔴 COUNT-ASSERTED BECAUSE THIS IS A DELETE PATH. The demo company
+  // is small, so it does not truncate today — but a short read here
+  // does not fail, it just leaves a prospect login alive after the demo
+  // is reported as torn down. Incompleteness and "no logins to remove"
+  // must not look the same to the caller.
+  // Hoisted: inside the page callback TypeScript cannot keep the
+  // narrowing on co.data, and widening it with `!` would hide a real
+  // null from a future reader.
+  const demoCompanyName = co.data.name
+  const roles = await pageAll<{ email: string; property: unknown }>((from, to) =>
+    db.from('user_roles').select('email, property', { count: 'exact' })
+      .eq('company', demoCompanyName)
+      .range(from, to))
+  if (roles.error || roles.incomplete) {
+    throw new Error(`user_roles read for teardown was not complete (${roles.rows.length} of ${roles.expected}) — refusing to report logins removed`)
+  }
+  const mine = (roles.rows ?? []).filter((r: { property: unknown }) =>
     Array.isArray(r.property) && r.property.length === 1 && r.property[0] === name)
   removed.logins = 0
   for (const r of mine as { email: string }[]) {
