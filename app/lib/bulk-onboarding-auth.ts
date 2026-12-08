@@ -3,6 +3,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { createSupabaseServerClient } from './server-auth'
 import { createSupabaseServiceClient } from './supabase-admin'
 import { BULK_BUCKET, BULK_OBJECT_PATH, MAX_BULK_BYTES } from './bulk-onboarding'
+import { escapeIlikeValue } from './supabase-query-escape'
 
 // The authorization both bulk-onboarding routes share.
 //
@@ -152,10 +153,27 @@ export async function authorizeBulkCompany(): Promise<BulkCompany> {
   // No .single(): a second role row would make it throw rather than
   // decide, and an inactive row must not count.
   const want = user.email.trim().toLowerCase()
-  const { data: roleRows, error: roleErr } = await db
-    .from('user_roles').select('email, role, company, is_active')
+  // 🔴 ONE ADDRESS, NOT THE WHOLE TABLE (2026-12-07, found by
+  // verify:readcap). This read had no filter and user_roles is 1,347
+  // rows against a 1,000-row PostgREST ceiling, so 347 addresses were
+  // invisible with NO error raised — the newest ones, because
+  // truncation is in physical order. A company_admin created after the
+  // window filled would be refused bulk upload with `no_active_role`,
+  // which tells a real CA their account has no role. Every NEW tenant
+  // A1 onboards lands in that band. Same root cause as 186672c /
+  // 6a8e55d. ILIKE not .in(), so stored case still matches the way the
+  // Node comparison below did; escaped so `_` is not a pattern.
+  const { data: roleRows, error: roleErr, count } = await db
+    .from('user_roles').select('email, role, company, is_active', { count: 'exact' })
+    .ilike('email', escapeIlikeValue(want))
   if (roleErr) {
     console.error('[bulk-onboarding] user_roles read:', roleErr)
+    return no(500, 'submit_failed', 'Something went wrong. Please try again.')
+  }
+  // A short read is not an answer. 500 is right; concluding
+  // "no active role" from part of the table is not.
+  if (count === null || (roleRows ?? []).length !== count) {
+    console.error('[bulk-onboarding] user_roles read TRUNCATED —', roleRows?.length, 'of', count)
     return no(500, 'submit_failed', 'Something went wrong. Please try again.')
   }
   const mine = (roleRows ?? []).filter(r =>

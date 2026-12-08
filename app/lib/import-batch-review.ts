@@ -4,6 +4,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { createSupabaseServerClient } from './server-auth'
 import { createSupabaseServiceClient } from './supabase-admin'
 import { readBulkObject } from './bulk-onboarding-auth'
+import { escapeIlikeValue } from './supabase-query-escape'
 import { parseBulkCsv, BULK_CSV_COLUMNS } from './bulk-onboarding'
 import {
   validateBulkRows, dbFlagErrors,
@@ -103,10 +104,28 @@ export async function authorizeImportOperator(): Promise<ImportOperator> {
   const db = createSupabaseServiceClient()
   // No .single(): a second role row would throw rather than decide.
   const want = user.email.trim().toLowerCase()
-  const { data: rows, error: roleErr } = await db
-    .from('user_roles').select('email, role, is_active')
+  // 🔴 ONE ADDRESS, NOT THE WHOLE TABLE (2026-12-07, found by
+  // verify:readcap). This read had no filter and user_roles is 1,347
+  // rows against a 1,000-row PostgREST ceiling, so 347 addresses were
+  // invisible with NO error raised — and truncation is in physical
+  // order, so the invisible ones are the newest. A super-admin created
+  // after the window filled would read as "not an operator" and be
+  // refused the entire import console with `not_operator`, a message
+  // that reads as a settled fact about their account. Same root cause
+  // as the Orleans claim incident (186672c) and the admin role lookups
+  // (6a8e55d). ILIKE not .in(), so stored case still matches as the
+  // Node comparison below did; escaped so `_` is not a pattern.
+  const { data: rows, error: roleErr, count } = await db
+    .from('user_roles').select('email, role, is_active', { count: 'exact' })
+    .ilike('email', escapeIlikeValue(want))
   if (roleErr) {
     console.error('[import-batch] user_roles read:', roleErr)
+    return no(500, 'review_failed', 'Something went wrong. Please try again.')
+  }
+  // A short read is not an answer. Refusing is right; concluding
+  // "not an operator" from part of the table is not.
+  if (count === null || (rows ?? []).length !== count) {
+    console.error('[import-batch] user_roles read TRUNCATED —', rows?.length, 'of', count)
     return no(500, 'review_failed', 'Something went wrong. Please try again.')
   }
   const mine = (rows ?? []).filter(r =>
