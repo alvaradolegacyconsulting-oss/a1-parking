@@ -194,7 +194,11 @@ export default function ManagerPortal() {
     eligibleAt: string  // ISO timestamp
     passes: AtCapPass[] // oldest-first
   }
-  const [atCapList, setAtCapList] = useState<{ limit: number; entries: AtCapEntry[] } | null>(null)
+  // `incomplete` distinguishes "nobody is at cap" from "the 30-day
+  // window could not be read in full", which otherwise both render as
+  // an empty list — and null already means "no limit is configured
+  // here", so it cannot carry a third meaning.
+  const [atCapList, setAtCapList] = useState<{ limit: number; entries: AtCapEntry[]; incomplete?: boolean } | null>(null)
   const [expandedAtCapPlate, setExpandedAtCapPlate] = useState<string | null>(null)
   const [residents, setResidents] = useState<any[]>([])
   const [stats, setStats] = useState({ total_vehicles: 0, active_passes: 0, violations_today: 0, violations_week: 0 })
@@ -270,6 +274,8 @@ export default function ManagerPortal() {
    * reassured by the Residents tab being fine.
    */
   const [vehiclesFetchFailed, setVehiclesFetchFailed] = useState(false)
+  /** The live visitor-pass list could not be confirmed complete. */
+  const [passesIncomplete, setPassesIncomplete] = useState(false)
   const [residentsFetchState, setResidentsFetchState] = useState<
     { status: 'ok' | 'error' | 'unexpectedly_empty' | 'incomplete' | 'idle'; at: number }
   >({ status: 'idle', at: Date.now() })
@@ -1841,13 +1847,29 @@ export default function ManagerPortal() {
 
   async function fetchPasses(property: string) {
     const now = new Date().toISOString()
-    const { data } = await supabase
-      .from('visitor_passes')
-      .select('*')
-      .ilike('property', property)
-      .gte('expires_at', now)
-      .eq('is_active', true)
-      .order('created_at', { ascending: false })
+    // Live passes — 21 at the busiest A1 property, so far from the cap.
+    // Paged because this list answers "is this car allowed here", and
+    // `data || []` with a discarded error already meant an RLS denial
+    // and a property with no visitors looked identical.
+    const read = await pageAll<Record<string, any>>((from, to) =>
+      supabase.from('visitor_passes')
+        .select('*', { count: 'exact' })
+        .ilike('property', property)
+        .gte('expires_at', now)
+        .eq('is_active', true)
+        .order('created_at', { ascending: false })
+        .range(from, to))
+    if (read.error || read.incomplete) {
+      console.error('[Manager fetchPasses] not complete —', {
+        property, rows: read.rows.length, expected: read.expected, error: read.error,
+      })
+      // Prior state PRESERVED; active_passes left alone rather than set
+      // to a smaller number.
+      setPassesIncomplete(true)
+      return
+    }
+    setPassesIncomplete(false)
+    const data = read.rows
     setPasses(data || [])
     setStats(s => ({ ...s, active_passes: data?.length || 0 }))
   }
@@ -1901,12 +1923,40 @@ export default function ManagerPortal() {
     const L = propRow.visitor_pass_limit as number
 
     const cutoff = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString()
-    const { data: passesInWindow } = await supabase
-      .from('visitor_passes')
-      .select('plate, visiting_unit, visitor_name, is_active, created_at, expires_at')
-      .eq('property', property)          // EXACT — mirrors trigger
-      .gte('created_at', cutoff)         // rolling-30
-      .order('created_at', { ascending: true })  // oldest-first — feeds eligible-at calc
+    // 🔴 THIS IS THE MANAGER'S VIEW OF THE QUOTA, NOT THE QUOTA.
+    // Enforcement is the DB trigger this predicate mirrors, so a short
+    // read here does not let anyone issue a pass they shouldn't. What it
+    // does is under-report: a plate at 12 passes shows as under the cap
+    // and the repeat use the list exists to surface goes unseen, which
+    // is a surveillance gap rather than an enforcement one.
+    //
+    // Measured 2026-12-08: Sugarberry Place holds 492 passes in a
+    // rolling 30-day window against the 1,000-row cap, 49% of the way
+    // there. The order is `ascending: true`, oldest-first, so
+    // truncation drops the NEWEST passes — the ones a rolling window
+    // turns on — and eligibleAgainAt would then compute a date from a
+    // set missing exactly the rows that move it.
+    const passRead = await pageAll<{
+      plate: string | null; visiting_unit: string | null; visitor_name: string | null
+      is_active: boolean | null; created_at: string; expires_at: string
+    }>((from, to) =>
+      supabase.from('visitor_passes')
+        .select('plate, visiting_unit, visitor_name, is_active, created_at, expires_at', { count: 'exact' })
+        .eq('property', property)          // EXACT — mirrors trigger
+        .gte('created_at', cutoff)         // rolling-30
+        .order('created_at', { ascending: true })  // oldest-first — feeds eligible-at calc
+        .range(from, to))
+    const passesInWindow = passRead.error || passRead.incomplete ? null : passRead.rows
+    if (passesInWindow === null) {
+      console.error('[Manager quota window] visitor_passes not complete —', {
+        property, rows: passRead.rows.length, expected: passRead.expected, error: passRead.error,
+      })
+      // Refuse rather than compute. The old code's `|| []` turned an
+      // incomplete read into "zero passes in the window", which is the
+      // most permissive answer available and the one that looks calmest.
+      setAtCapList({ limit: L, entries: [], incomplete: true })
+      return
+    }
 
     const normalize = (s: string | null | undefined): string =>
       (s || '').toUpperCase().replace(/[^A-Z0-9]/g, '')
@@ -1916,7 +1966,7 @@ export default function ManagerPortal() {
 
     // Group by normalized plate; exclude exempt entirely.
     const byPlate = new Map<string, AtCapPass[]>()
-    for (const p of (passesInWindow as AtCapPass[] | null) || []) {
+    for (const p of passesInWindow as unknown as AtCapPass[]) {
       const n = normalize(p.plate)
       if (!n || exemptSet.has(n)) continue
       let bucket = byPlate.get(n)
@@ -5274,6 +5324,13 @@ export default function ManagerPortal() {
             </p>
           </div>
         )}
+        {activeTab === 'passes' && manager && passesIncomplete && (
+          <div style={{ background:'#2a1015', border:'1px solid #7f1d1d', borderRadius:'8px', padding:'12px 14px', marginBottom:'12px' }}>
+            <p style={{ color:'#fca5a5', fontSize:'13px', margin:0, lineHeight:1.5 }}>
+              The visitor pass list could not be read in full. Showing the last version — a plate missing from it is not evidence the visitor has no pass.
+            </p>
+          </div>
+        )}
         {activeTab === 'vehicles' && manager && vehiclesFetchFailed && (
           <div style={{ background:'#2a1015', border:'1px solid #7f1d1d', borderRadius:'8px', padding:'12px 14px', marginBottom:'12px' }}>
             <p style={{ color:'#fca5a5', fontSize:'13px', margin:'0 0 6px', lineHeight:1.5, fontWeight:600 }}>
@@ -6425,7 +6482,15 @@ export default function ManagerPortal() {
                 there's something to look at. The trigger's short-circuit
                 on exempt plates is mirrored in fetchAtCapData; a plate
                 the trigger will let through is never surfaced here. */}
-            {atCapList && atCapList.entries.length > 0 && (
+            {atCapList?.incomplete && (
+              <div style={{ background:'#2a1015', border:'1px solid #7f1d1d', borderRadius:'8px', padding:'10px 12px', marginBottom:'10px' }}>
+                <p style={{ color:'#fca5a5', fontSize:'12px', margin:0, lineHeight:1.5 }}>
+                  The 30-day pass history could not be read in full, so the at-cap list is not shown.
+                  An empty list here would mean no plate is at the limit, which is not something this read can confirm right now.
+                </p>
+              </div>
+            )}
+            {atCapList && !atCapList.incomplete && atCapList.entries.length > 0 && (
               <div style={{ background:'#161b26', border:'1px solid #a16207', borderRadius:'10px', padding:'14px', marginBottom:'14px' }}>
                 <p style={{ color:'#fbbf24', fontSize:'11px', textTransform:'uppercase', letterSpacing:'0.08em', margin:'0 0 4px', fontWeight:'bold' }}>
                   Plates at visitor pass cap

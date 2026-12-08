@@ -1,6 +1,7 @@
 'use client'
 import { useState, useEffect, useRef } from 'react'
 import { supabase } from '../supabase'
+import { pageAll } from '../lib/paged-read'
 import { logAudit } from '../lib/audit'
 import SupportContact from '../components/SupportContact'
 import { normalizePlate } from '../lib/plate'
@@ -709,13 +710,20 @@ export default function DriverPortal() {
       // and inventing UI for it mid-arc is scope creep. If A1
       // later wants revocation visible to drivers, that's its own
       // small feature.
-      supabase
-        .from('visitor_passes')
-        .select('plate, expires_at, created_at')
-        .ilike('property', escapedProperty)
-        .eq('is_active', true)
-        .gte('created_at', twentyFourHoursAgo)
-        .order('created_at', { ascending: false }),
+      // 🔴 A DRIVER READS THIS AT THE CURB. A pass missing from this
+      // list is a car that looks unauthorised, so the consequence of a
+      // short read here is a tow, not a wrong number. 24 hours at one
+      // property is nowhere near the cap today — it is paged because of
+      // what it is used for, not because of how big it is.
+      pageAll<{ plate: string; expires_at: string; created_at: string }>((from, to) =>
+        supabase
+          .from('visitor_passes')
+          .select('plate, expires_at, created_at', { count: 'exact' })
+          .ilike('property', escapedProperty)
+          .eq('is_active', true)
+          .gte('created_at', twentyFourHoursAgo)
+          .order('created_at', { ascending: false })
+          .range(from, to)),
       // Guest auth: inline column selection (list only needs plate +
       // start_date + end_date; drops non_resident_reason to keep the
       // list plate-only per PII decision).
@@ -729,17 +737,22 @@ export default function DriverPortal() {
         .gte('end_date', todayIso)
         .order('end_date', { ascending: true }),
     ])
-    if (passRes.error || guestRes.error) {
+    if (passRes.error || guestRes.error || passRes.incomplete) {
       console.error('[Driver fetchActivePasses] query failed', {
         property,
         pass_error: passRes.error,
+        pass_incomplete: passRes.incomplete ? `${passRes.rows.length} of ${passRes.expected}` : false,
         guest_error: guestRes.error,
       })
+      // An incomplete pass list takes the SAME path as an error: the
+      // driver sees the banner and the previous list, not a shorter one
+      // presented as current. A pass absent from this screen reads as
+      // an unauthorised car.
       setPassesFetchState({ status: 'error', at: Date.now() })
       // Prior state PRESERVED on error.
       return
     }
-    const allPasses = passRes.data ?? []
+    const allPasses = passRes.rows
     const now = Date.now()
     // Client-side split on expires_at — separates the live from the
     // recently-lapsed. is_active NOT part of the predicate (per

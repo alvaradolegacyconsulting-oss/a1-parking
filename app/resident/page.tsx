@@ -2,6 +2,7 @@
 import { useState, useEffect, useRef } from 'react'
 import { residentDisplayName, residentOptionLabel } from '../lib/display-name'
 import { supabase } from '../supabase'
+import { pageAll } from '../lib/paged-read'
 import ParkingTagField from '../components/ParkingTagField'
 import PlateStateSelect from '../components/PlateStateSelect'
 import { logAudit } from '../lib/audit'
@@ -99,6 +100,8 @@ export default function ResidentPortal() {
   // v1+ name), not `space_number` (backfilled legacy).
   const [assignedSpaces, setAssignedSpaces] = useState<Array<{ id: number; label: string; type: string | null }>>([])
   const [passes, setPasses] = useState<any[]>([])
+  /** The visitor-pass list could not be confirmed complete. */
+  const [passesIncomplete, setPassesIncomplete] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   // B66.5 commit 4.3: past_due banner state.
@@ -237,13 +240,32 @@ export default function ResidentPortal() {
       }
       const normalized = normalizePlate(visitorForm.plate)
       const cutoff = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString()
-      const { data: passesInWindow } = await supabase
-        .from('visitor_passes')
-        .select('created_at, plate')
-        .eq('property', resident.property)
-        .gte('created_at', cutoff)
-        .order('created_at', { ascending: true })
+      // 🔴 THIS COMPUTES THE "ELIGIBLE AGAIN ON" DATE, and it is ordered
+      // oldest-first, so truncation drops the NEWEST passes — exactly
+      // the rows that move the date. The resident is already known to
+      // be at_limit (the RPC decided that above and the trigger
+      // enforces it), so a short read cannot let anyone issue a pass;
+      // it would quote a date EARLIER than the truth, which is worse
+      // than quoting none. Measured 2026-12-08: 492 passes in a
+      // 30-day window at the busiest property, 49% of the cap.
+      const passRead = await pageAll<{ created_at: string; plate: string }>((from, to) =>
+        supabase.from('visitor_passes')
+          .select('created_at, plate', { count: 'exact' })
+          .eq('property', resident.property)
+          .gte('created_at', cutoff)
+          .order('created_at', { ascending: true })
+          .range(from, to))
       if (cancelled) return
+      if (passRead.error || passRead.incomplete) {
+        console.error('[Resident eligible-again] visitor_passes not complete —', {
+          rows: passRead.rows.length, expected: passRead.expected, error: passRead.error,
+        })
+        // No date rather than a date that may be too early. The form
+        // still shows the at-limit state from the RPC.
+        setEligibleAgainStr(null)
+        return
+      }
+      const passesInWindow = passRead.rows
       // Client-side plate normalization filter — mirrors the trigger's
       // UPPER(regexp_replace(plate, '[^A-Z0-9]', '', 'gi')) predicate.
       const forThisPlate = ((passesInWindow ?? []) as Array<{ created_at: string; plate: string }>)
@@ -595,13 +617,25 @@ export default function ResidentPortal() {
 
   async function fetchPasses(unit: string) {
     const now = new Date().toISOString()
-    const { data } = await supabase
-      .from('visitor_passes')
-      .select('*')
-      .ilike('visiting_unit', unit)
-      .gte('expires_at', now)
-      .order('created_at', { ascending: false })
-    setPasses(data || [])
+    // One unit's live passes — 2 at the busiest. Paged because the
+    // discarded `error` plus `data || []` meant an RLS denial rendered
+    // as "you have no visitor passes", which a resident would act on.
+    const read = await pageAll<Record<string, any>>((from, to) =>
+      supabase.from('visitor_passes')
+        .select('*', { count: 'exact' })
+        .ilike('visiting_unit', unit)
+        .gte('expires_at', now)
+        .order('created_at', { ascending: false })
+        .range(from, to))
+    if (read.error || read.incomplete) {
+      console.error('[Resident fetchPasses] not complete —', {
+        rows: read.rows.length, expected: read.expected, error: read.error,
+      })
+      setPassesIncomplete(true)
+      return
+    }
+    setPassesIncomplete(false)
+    setPasses(read.rows || [])
   }
 
   async function fetchMyViolations() {
@@ -2017,7 +2051,13 @@ export default function ResidentPortal() {
               </div>
             )}
 
-            {passes.length === 0 ? (
+            {/* "No active visitor passes" is a claim. When the read could
+                not be confirmed complete it is not one this page can make. */}
+            {passesIncomplete ? (
+              <div style={{ background:'#161b26', border:'1px solid #2a2f3d', borderRadius:'10px', padding:'32px', textAlign:'center' }}>
+                <p style={{ color:'#d08770', fontSize:'13px', margin:'0' }}>Your visitor passes could not be loaded. Please refresh.</p>
+              </div>
+            ) : passes.length === 0 ? (
               <div style={{ background:'#161b26', border:'1px solid #2a2f3d', borderRadius:'10px', padding:'32px', textAlign:'center' }}>
                 <p style={{ color:'#555', fontSize:'13px', margin:'0' }}>No active visitor passes</p>
               </div>

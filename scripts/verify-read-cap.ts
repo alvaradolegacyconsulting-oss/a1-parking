@@ -290,6 +290,8 @@ interface Finding {
   table: string
   cols: string[]
   kind: 'unbounded' | 'near-ceiling-limit' | 'unresolvable-limit'
+  /** `.in('property', …)` — a SET of properties, i.e. company-wide in effect. */
+  inProps: boolean
 }
 
 async function main() {
@@ -387,8 +389,9 @@ async function main() {
       seen.set(kk, occ + 1)
       const fk = `${kk}|${occ}`
 
-      if (nearCeiling) { found.push({ key: fk, where, table, cols, kind: 'near-ceiling-limit' }); continue }
-      if (unresolvable) { found.push({ key: fk, where, table, cols, kind: 'unresolvable-limit' }); continue }
+      const inProps = /\.in\(\s*['"]property['"]\s*,/.test(ch)
+      if (nearCeiling) { found.push({ key: fk, where, table, cols, kind: 'near-ceiling-limit', inProps }); continue }
+      if (unresolvable) { found.push({ key: fk, where, table, cols, kind: 'unresolvable-limit', inProps }); continue }
 
       if (!cappable.has(table)) { sanctioned++; continue }
       if (/head:\s*true/.test(ch)) { sanctioned++; continue }
@@ -444,7 +447,7 @@ async function main() {
         if (staged.test(block)) { sanctioned++; continue }
       }
 
-      found.push({ key: fk, where, table, cols, kind: 'unbounded' })
+      found.push({ key: fk, where, table, cols, kind: 'unbounded', inProps })
     }
   }
 
@@ -531,15 +534,26 @@ async function main() {
       for (const s of fixed.slice(0, 12)) console.log(`      ${s.where}  ${s.table}`)
     }
 
-    // What is LIVE versus latent, so the queue orders itself. A read
-    // filtered only by company on a table where one tenant already
-    // exceeds the ceiling is truncating in production right now.
-    const companyOnly = found.filter(f =>
-      f.cols.length > 0 && !f.cols.some(c => STRUCTURAL[c]) &&
-      f.cols.includes('company') && !f.cols.includes('property') &&
-      (sizes[f.table] ?? 0) > CEILING)
-    console.log(`\n   live for a tenant past the ceiling (company-only): ${companyOnly.length}`)
-    for (const f of companyOnly) console.log(`      ${f.where}  ${f.table}  [${f.cols.join(',')}]`)
+    // Candidates for being LIVE rather than latent, so the queue orders
+    // itself. Not proof — each still has to be measured. Of the three
+    // this listed on 2026-12-08, one truncated and two were held small
+    // by a role filter.
+    //
+    // 🔴 `.in('property', …)` COUNTS AS COMPANY-WIDE. Filtering by a
+    // SET of properties is categorically unlike filtering by one, and
+    // naming the column `property` made it look scoped: the CA
+    // analytics pass read was `.in('property', propNames)` over every
+    // A1 property and returned 1,000 of 4,322 — 23% — with September
+    // and November showing 0 passes against 1,130 and 540. It was not
+    // on this list, and that omission is why I went looking at
+    // visitor_passes by measurement rather than by the gate's ranking.
+    const liveCandidates = found.filter(f => {
+      if (f.cols.some(c => STRUCTURAL[c])) return false
+      if ((sizes[f.table] ?? 0) <= CEILING) return false
+      return (f.cols.includes('company') && !f.cols.includes('property')) || f.inProps
+    })
+    console.log(`\n   candidates for live truncation (company-wide in effect): ${liveCandidates.length}`)
+    for (const f of liveCandidates) console.log(`      ${f.where}  ${f.table}  [${f.cols.join(',')}]`)
     const byTable = new Map<string, number>()
     for (const f of found) byTable.set(f.table, (byTable.get(f.table) ?? 0) + 1)
     console.log(`   remaining by table: ${[...byTable.entries()].sort((a, b) => b[1] - a[1]).map(([t, n]) => `${t} ${n}`).join(', ')}`)

@@ -288,7 +288,10 @@ export default function CompanyAdminPortal() {
   const [editMediaViolationId, setEditMediaViolationId] = useState<number | null>(null)
   // Phase 2a: Plan tab state — current calendar-month visitor-pass counts
   // per property. Populated by loadPlanData() when the Plan tab activates.
-  const [visitorPassesThisMonth, setVisitorPassesThisMonth] = useState<Record<string, number>>({})
+  /** null = the month's passes could not be read in full. {} = none yet. */
+  const [visitorPassesThisMonth, setVisitorPassesThisMonth] = useState<Record<string, number> | null>({})
+  /** The live visitor-pass list could not be confirmed complete. */
+  const [passesIncomplete, setPassesIncomplete] = useState(false)
   const [planLoading, setPlanLoading] = useState(false)
   // CA CRM Slice 1: approved-permit count for the Plan strip permit tile
   // (PM-track only). Loaded in loadPlanData; same predicate as
@@ -1053,14 +1056,25 @@ export default function CompanyAdminPortal() {
 
   async function fetchPasses(property: string) {
     const now = new Date().toISOString()
-    const { data, error } = await supabase.from('visitor_passes').select('*')
-      .ilike('property', property).gte('expires_at', now).eq('is_active', true)
-      .order('created_at', { ascending: false })
-    if (error) {
-      console.error('[CA fetchPasses] failed', { property, error })
+    // Live passes only — 21 at the busiest A1 property, so this is far
+    // from the cap. Paged anyway because the list is what a CA reads to
+    // answer "is this car allowed here", and the cost of being wrong is
+    // the same whether the cap is close or not.
+    const read = await pageAll<Record<string, any>>((from, to) =>
+      supabase.from('visitor_passes').select('*', { count: 'exact' })
+        .ilike('property', property).gte('expires_at', now).eq('is_active', true)
+        .order('created_at', { ascending: false })
+        .range(from, to))
+    if (read.error || read.incomplete) {
+      console.error('[CA fetchPasses] not complete', {
+        property, rows: read.rows.length, expected: read.expected, error: read.error,
+      })
       setPasses([])
+      setPassesIncomplete(true)
       return
     }
+    setPassesIncomplete(false)
+    const data = read.rows
     setPasses(data || [])
     setStats(s => ({ ...s, active_passes: data?.length || 0 }))
   }
@@ -1598,23 +1612,40 @@ export default function CompanyAdminPortal() {
     const propNames = (properties || []).map(p => p.name).filter(Boolean)
     if (propNames.length > 0) {
       const monthStart = new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString()
-      const { data: passData, error: passErr } = await supabase.from('visitor_passes')
-        .select('property')
-        .in('property', propNames)
-        .gte('created_at', monthStart)
-      if (passErr) {
-        console.error('[CA loadPlanData passes] failed', { company: role.company, error: passErr })
+      // `.in('property', propNames)` over every property is a
+      // company-wide read wearing a property filter: 539 rows this
+      // month for A1, 54% of the cap, and it grows with the portfolio.
+      const planPassRead = await pageAll<{ property: string }>((from, to) =>
+        supabase.from('visitor_passes')
+          .select('property', { count: 'exact' })
+          .in('property', propNames)
+          .gte('created_at', monthStart)
+          .range(from, to))
+      const passData = planPassRead.error || planPassRead.incomplete ? null : planPassRead.rows
+      if (passData === null) {
+        console.error('[CA loadPlanData passes] not complete', {
+          company: role.company, rows: planPassRead.rows.length,
+          expected: planPassRead.expected, error: planPassRead.error,
+        })
       }
-      const counts: Record<string, number> = {}
-      for (const p of propNames) counts[p] = 0
-      for (const row of passData || []) {
-        const key = String(row.property || '')
-        if (key in counts) counts[key]++
+      if (passData === null) {
+        // 🔴 NOT ZEROES. `passData || []` would have left every property
+        // reading "0 this month", which is a specific and wrong claim
+        // about the operator's own usage rather than a missing number.
+        setVisitorPassesThisMonth(null)
+      } else {
+        const counts: Record<string, number> = {}
+        for (const p of propNames) counts[p] = 0
+        for (const row of passData) {
+          const key = String(row.property || '')
+          if (key in counts) counts[key]++
+        }
+        setVisitorPassesThisMonth(counts)
       }
-      setVisitorPassesThisMonth(counts)
     } else {
       setVisitorPassesThisMonth({})
     }
+
     // CA CRM Slice 1: approved-permit count for the Plan strip (PM-track
     // only). Same predicate as countActiveRecords() at
     // stripe-mutations.ts:207-210 so the CA surface matches the meter's
@@ -4173,11 +4204,36 @@ export default function CompanyAdminPortal() {
       supabase.from('violations').select('property,created_at,tow_ticket_generated,violation_type,driver_name').eq('is_confirmed', true).is('voided_at', null).in('property', propNames).gte('created_at', startDate.toISOString()),
     ])
 
-    let passCount = 0
+    // 🔴 LIVE TRUNCATION, MEASURED 2026-12-08. This read is
+    // `.in('property', propNames)` across every A1 property over the
+    // analytics window: 4,321 visitor passes for the 6-month default
+    // against PostgREST's 1,000-row cap. It was returning 23% of the
+    // data and `passCount = pData?.length` reported that as the total,
+    // with the per-month histogram built from the same quarter.
+    //
+    // The filter named `property`, not `company`, which is why neither
+    // I nor the gate's live-candidate list spotted it: a `.in()` over
+    // every property IS a company-wide read wearing a property filter.
+    let passCount: number | null = 0
     const passMonthMap: Record<string, number> = {}
-    const { data: pData } = await supabase.from('visitor_passes').select('created_at').in('property', propNames).gte('created_at', startDate.toISOString())
-    passCount = pData?.length || 0
-    ;(pData || []).forEach((p: any) => { const k = mk(new Date(p.created_at)); passMonthMap[k] = (passMonthMap[k] || 0) + 1 })
+    const passRead = await pageAll<{ created_at: string }>((from, to) =>
+      supabase.from('visitor_passes')
+        .select('created_at', { count: 'exact' })
+        .in('property', propNames)
+        .gte('created_at', startDate.toISOString())
+        .range(from, to))
+    if (passRead.error || passRead.incomplete) {
+      console.error('[CA analytics passes] not complete —', {
+        rows: passRead.rows.length, expected: passRead.expected, error: passRead.error,
+      })
+      // null, not the short number. A visitor-pass total is the kind of
+      // figure an operator quotes to a client; a quarter of it looks
+      // entirely plausible and nothing on the screen would contradict it.
+      passCount = null
+    } else {
+      passCount = passRead.rows.length
+      passRead.rows.forEach(p => { const k = mk(new Date(p.created_at)); passMonthMap[k] = (passMonthMap[k] || 0) + 1 })
+    }
 
     const viols = vData || []
     const byProp: Record<string, { violations: number; tows: number }> = {}
@@ -5689,7 +5745,13 @@ export default function CompanyAdminPortal() {
         {/* ── VISITORS ── */}
         {activeTab === 'visitors' && (
           <div>
-            {passes.length === 0 ? (
+            {/* An incomplete read must not render as "no active visitor
+                passes" — that is the sentence a CA would act on. */}
+            {passesIncomplete ? (
+              <div style={{ background:'#161b26', border:'1px solid #2a2f3d', borderRadius:'10px', padding:'40px', textAlign:'center' }}>
+                <p style={{ color:'#d08770', fontSize:'13px', margin:'0' }}>The visitor pass list could not be read in full. Please refresh.</p>
+              </div>
+            ) : passes.length === 0 ? (
               <div style={{ background:'#161b26', border:'1px solid #2a2f3d', borderRadius:'10px', padding:'40px', textAlign:'center' }}>
                 <p style={{ color:'#555', fontSize:'13px', margin:'0' }}>No active visitor passes</p>
               </div>
@@ -9163,7 +9225,13 @@ export default function CompanyAdminPortal() {
                   {[
                     { label:'Total Violations', val:caAnalytics.totalViolations, sub:'in period', subColor:'#555' },
                     { label:'Avg Tow Rate', val:`${caAnalytics.avgTowRate}%`, sub:'towed per violation', subColor:'#555', valColor: caAnalytics.avgTowRate > 30 ? '#E24B4A' : '#C9A227' },
-                    { label:'Visitor Passes', val:caAnalytics.passCount, sub:'issued in period', subColor:'#555' },
+                    // passCount is null when the read could not be confirmed
+                    // complete; the trend chart's pass series is empty in that
+                    // case too, so both say "unavailable" rather than "fewer".
+                    { label:'Visitor Passes',
+                      val: caAnalytics.passCount === null ? '—' : caAnalytics.passCount,
+                      sub: caAnalytics.passCount === null ? 'could not be read in full' : 'issued in period',
+                      subColor:'#555' },
                     // B210 (2026-06-24): Pending Disputes insights chip removed (dispute flow retired)
                   ].map((c, i) => (
                     <div key={i} style={{ background:'#161b26', border:'1px solid #2a2f3d', borderRadius:'10px', padding:'14px' }}>
@@ -9658,11 +9726,11 @@ export default function CompanyAdminPortal() {
                   ) : (
                     <div style={{ marginTop:'4px' }}>
                       {properties.map(prop => {
-                        const used = visitorPassesThisMonth[prop.name] ?? 0
+                        const used = visitorPassesThisMonth === null ? null : (visitorPassesThisMonth[prop.name] ?? 0)
                         return (
                           <div key={prop.id || prop.name} style={{ display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:'6px' }}>
                             <span style={{ color:'#aaa', fontSize:'11px' }}>{prop.name}</span>
-                            <span style={{ color:'#aaa', fontSize:'11px' }}>{used} this month</span>
+                            <span style={{ color:'#aaa', fontSize:'11px' }}>{used === null ? 'not available' : `${used} this month`}</span>
                           </div>
                         )
                       })}

@@ -1,7 +1,7 @@
 {
-  "recorded_at": "2026-12-08T17:45:41.606Z",
+  "recorded_at": "2026-12-08T17:51:53.410Z",
   "note": "Known reads that cannot confirm completeness. MUST ONLY SHRINK. Not permission — an inventory of debt.",
-  "count": 18,
+  "count": 10,
   "sites": [
     {
       "key": "app/admin/page.tsx|residents|is_active|0",
@@ -14,7 +14,7 @@
     },
     {
       "key": "app/company_admin/page.tsx|residents|property|0",
-      "where": "app/company_admin/page.tsx:727",
+      "where": "app/company_admin/page.tsx:730",
       "table": "residents",
       "cols": [
         "property"
@@ -23,53 +23,11 @@
     },
     {
       "key": "app/company_admin/page.tsx|vehicles|property,is_active|0",
-      "where": "app/company_admin/page.tsx:952",
+      "where": "app/company_admin/page.tsx:955",
       "table": "vehicles",
       "cols": [
         "property",
         "is_active"
-      ],
-      "kind": "unbounded"
-    },
-    {
-      "key": "app/company_admin/page.tsx|visitor_passes|property,expires_at,is_active|0",
-      "where": "app/company_admin/page.tsx:1056",
-      "table": "visitor_passes",
-      "cols": [
-        "property",
-        "expires_at",
-        "is_active"
-      ],
-      "kind": "unbounded"
-    },
-    {
-      "key": "app/company_admin/page.tsx|visitor_passes|property,created_at|0",
-      "where": "app/company_admin/page.tsx:1601",
-      "table": "visitor_passes",
-      "cols": [
-        "property",
-        "created_at"
-      ],
-      "kind": "unbounded"
-    },
-    {
-      "key": "app/company_admin/page.tsx|visitor_passes|property,created_at|1",
-      "where": "app/company_admin/page.tsx:4178",
-      "table": "visitor_passes",
-      "cols": [
-        "property",
-        "created_at"
-      ],
-      "kind": "unbounded"
-    },
-    {
-      "key": "app/driver/page.tsx|visitor_passes|property,is_active,created_at|0",
-      "where": "app/driver/page.tsx:713",
-      "table": "visitor_passes",
-      "cols": [
-        "property",
-        "is_active",
-        "created_at"
       ],
       "kind": "unbounded"
     },
@@ -125,7 +83,7 @@
     },
     {
       "key": "app/manager/page.tsx|spaces|property|0",
-      "where": "app/manager/page.tsx:829",
+      "where": "app/manager/page.tsx:835",
       "table": "spaces",
       "cols": [
         "property"
@@ -133,53 +91,12 @@
       "kind": "unbounded"
     },
     {
-      "key": "app/manager/page.tsx|visitor_passes|property,expires_at,is_active|0",
-      "where": "app/manager/page.tsx:1845",
-      "table": "visitor_passes",
-      "cols": [
-        "property",
-        "expires_at",
-        "is_active"
-      ],
-      "kind": "unbounded"
-    },
-    {
-      "key": "app/manager/page.tsx|visitor_passes|property,created_at|0",
-      "where": "app/manager/page.tsx:1905",
-      "table": "visitor_passes",
-      "cols": [
-        "property",
-        "created_at"
-      ],
-      "kind": "unbounded"
-    },
-    {
-      "key": "app/resident/page.tsx|visitor_passes|property,created_at|0",
-      "where": "app/resident/page.tsx:241",
-      "table": "visitor_passes",
-      "cols": [
-        "property",
-        "created_at"
-      ],
-      "kind": "unbounded"
-    },
-    {
       "key": "app/resident/page.tsx|spaces|property,space_number|0",
-      "where": "app/resident/page.tsx:485",
+      "where": "app/resident/page.tsx:507",
       "table": "spaces",
       "cols": [
         "property",
         "space_number"
-      ],
-      "kind": "unbounded"
-    },
-    {
-      "key": "app/resident/page.tsx|visitor_passes|visiting_unit,expires_at|0",
-      "where": "app/resident/page.tsx:599",
-      "table": "visitor_passes",
-      "cols": [
-        "visiting_unit",
-        "expires_at"
       ],
       "kind": "unbounded"
     }
