@@ -88,6 +88,11 @@ export const ROUTE_EXPOSURE: Record<string, Expectation> = {
     note: 'PM twin of /operators (HAA campaign). `content`, not `page`, for the same reason: this is a landing page whose server-rendered copy IS the product, and a 200 with an empty shell would pass a status check while showing a cold reader nothing.',
   },
   '/everyspace': { kind: 'redirect', to: '/property-managers', note: 'Printed HAA short path. Deliberately NOT in the sitemap.' },
+  '/residents': {
+    kind: 'content',
+    marker: 'All from your phone',
+    note: 'Resident-facing explainer, the counterpart to /operators. The link A1 and its PMs send a community. `content`, not `page`, and the marker is deliberately BODY-ONLY: this page also carries its copy in its meta description, and a marker that appears in <meta> would pass on an empty shell, which is the exact failure /operators was caught with. Server component, so the copy is in the first response.',
+  },
   '/videos': {
     kind: 'content',
     marker: 'See it',
@@ -189,6 +194,13 @@ export const ROUTE_EXPOSURE: Record<string, Expectation> = {
   '/api/bulk-onboarding/submit':  { kind: 'login' },
   '/api/admin/user-active':       { kind: 'login' },
   '/api/admin/property-active':   { kind: 'login' },
+  // 🔴 NOT this GO's route, and not a new omission: added 2026-12-08 in
+  // 1cb1813 (the Footprint logins tile) and never declared, so D1 has
+  // been failing on main since. That window's verify set did not include
+  // verify:routes. POST-only and absent from publicPaths, so middleware
+  // answers first — 307 to /login is the correct result for a route that
+  // returns resident account and sign-in counts.
+  '/api/admin/footprint-logins':  { kind: 'login' },
   // The approval queue. All four refuse anonymously through the
   // middleware and then again through authorizeImportOperator(), which
   // requires an ACTIVE admin — not requireAdmin(), which does not read
