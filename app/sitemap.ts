@@ -49,6 +49,13 @@ export default function sitemap(): MetadataRoute.Sitemap {
     // redirect asks a crawler to spend a fetch learning what the
     // canonical entry already told it.
     { url: `${BASE}/property-managers`, lastModified: now, changeFrequency: 'monthly', priority: 0.9 },
+    // The resident counterpart to /operators, same priority: it is the
+    // link a leasing office sends a community, and it renders its copy
+    // server-side, so a crawl of it lands on the page rather than the
+    // shell that keeps /signup out of this list. Checked anonymously
+    // before listing, per the rule at the top of this file: 200, no
+    // redirect, copy present.
+    { url: `${BASE}/residents`, lastModified: now, changeFrequency: 'monthly', priority: 0.9 },
     { url: `${BASE}/videos`, lastModified: now, changeFrequency: 'monthly', priority: 0.8 },
     { url: `${BASE}/terms`, lastModified: now, changeFrequency: 'yearly', priority: 0.3 },
     { url: `${BASE}/privacy`, lastModified: now, changeFrequency: 'yearly', priority: 0.3 },
