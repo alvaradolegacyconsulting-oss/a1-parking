@@ -34,6 +34,22 @@ import type { MetadataRoute } from 'next'
 // 🔴 `allow` is a claim that an anonymous visitor gets the page. Check a
 // route logged out before listing it here.
 
+// ── 2026-12-14: /residents is an ALLOW that is not optional ────────
+//
+// 🔴 robots.txt paths are PREFIX matches, not exact ones. `Disallow:
+// /resident` below — the resident PORTAL — therefore also matches
+// /residents, the public resident explainer shipped today. Without an
+// explicit Allow, a page built to be indexable was disallowed by a rule
+// aimed at something else, and nothing would have said so: the page
+// returns a clean 200 to everyone, including to a crawler that has
+// already decided not to ask for it.
+//
+// The explicit entry resolves it because the longest matching rule
+// wins (RFC 9309 §2.2.2, and Google's implementation): Allow /residents
+// is 10 characters against Disallow /resident's 9. Same collision class
+// as middleware's startsWith allowlist, where '/resident' would have
+// opened the portal — one character, opposite direction, both silent.
+
 const BASE = 'https://shieldmylot.com'
 
 export default function robots(): MetadataRoute.Robots {
@@ -41,7 +57,7 @@ export default function robots(): MetadataRoute.Robots {
     rules: [
       {
         userAgent: '*',
-        allow: ['/', '/operators', '/property-managers', '/videos', '/terms', '/privacy', '/saas', '/signup'],
+        allow: ['/', '/operators', '/property-managers', '/residents', '/videos', '/terms', '/privacy', '/saas', '/signup'],
         disallow: [
           '/admin',
           '/company_admin',
