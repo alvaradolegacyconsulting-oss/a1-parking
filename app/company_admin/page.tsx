@@ -12,6 +12,7 @@ import { printQRSign, buildQRCardHtml } from '../lib/qr-print'
 import { showClaimFlyer, claimFlyerUrl } from '../lib/claim-flyer'
 import { promptDeactivatePropertyConfirm } from '../lib/deactivate-property-guard'
 import { PLATE_STATUS_META, type PlateStatus } from '../lib/plate-status'
+import { pickVerdict, inactiveVehicleHistoryType } from '../lib/plate-verdict'
 // AP-MANAGE-CLIENT (2026-07-23): standing authorization per-property manager.
 // CA has no Visitor Pass Quota Exemptions section here (that's manager-
 // only) — this component's header + empty-state copy carry the whole
@@ -3649,138 +3650,164 @@ export default function CompanyAdminPortal() {
     }
   }
 
+  // ════════════════════════════════════════════════════════════════
+  // CA plate lookup — parallel branches, shared verdict order
+  // ════════════════════════════════════════════════════════════════
+  //
+  // 🔴 Rewritten 2026-12-19. The previous version was a SERIAL cascade
+  // of early returns in this order:
+  //
+  //   active vehicle → authorized plate → ANY inactive vehicle row →
+  //   plate change → guest auth → live visitor pass
+  //
+  // which gave a deactivated vehicle row the verdict over a visitor
+  // pass that was live for another fourteen hours. The driver portal
+  // had the same order and at least printed the pass underneath; this
+  // surface returned before the pass was ever fetched, so there was
+  // nothing on screen to contradict a bare PERMIT EXPIRED.
+  //
+  // Two changes: every branch now runs regardless of what matched, and
+  // the pick order comes from app/lib/plate-verdict.ts, shared with the
+  // driver and gated against pm_plate_lookup.
+  //
+  // The bare `.single()` on the inactive-vehicle read is gone too. It
+  // errored whenever a plate had more than one inactive row — which is
+  // routine, those rows are not covered by vehicles_plate_norm_uniq —
+  // and the error was discarded, so the lookup fell through to the pass
+  // and was accidentally RIGHT for duplicates and wrong for single
+  // rows. Both shapes now behave the same way.
   async function searchPlate(plateVal?: string) {
     const val = plateVal ?? plate
     if (!val || searching) return
     setSearching(true); setScanMsg(''); setResult(null); setShowViolation(false); setPendingDecline(null); setTicketTarget(null)
     const clean = val.toUpperCase().replace(/\s/g, '').trim()
     const companyPropNames = properties.map(p => (p.name || '').toLowerCase())
-
-    const { data: activeVeh } = await supabase.from('vehicles').select('*').ilike('plate', clean).eq('is_active', true).single()
-    if (activeVeh) {
-      const inCompany = companyPropNames.includes((activeVeh.property || '').toLowerCase())
-      if (inCompany) {
-        if (selectedProperty && activeVeh.property?.toLowerCase() !== selectedProperty.name?.toLowerCase()) {
-          setSearching(false); setResult({ status: 'otherproperty', data: activeVeh }); return
-        }
-        setSearching(false); setResult({ status: 'authorized', data: activeVeh }); return
-      }
-    }
-
-    // ── Branch 1.5: Authorized plate (AP-CASCADE) ─────────────────────
-    // Standing authorization (staff, vendors, contractors). Same DEFINER
-    // RPC used by driver + pm_plate_lookup — one implementation across
-    // all three plate-resolution paths. p_property is passed when a
-    // property is selected (avoids vendor-two-buildings older-row-wins
-    // otherproperty misreport where LIMIT 1 picks the wrong tenant);
-    // NULL for genuine cross-company scan.
-    // Property-name comparison uses .trim() both sides — matches B1/B2
-    // normalization convention; a stored trailing-space name won't
-    // produce a false 'otherproperty'.
-    // Reuses existing 'otherproperty' render — verbatim inspection
-    // 2026-07-23 confirms it reads result.data.property only; AP payload
-    // supplies it. Label surfaced on CA (portal-only per RPC role-
-    // conditional return; driver's payload never includes it).
-    {
-      const { data: apCheck, error: apErr } = await supabase
-        .rpc('check_authorized_plate', { p_plate: clean, p_property: selectedProperty?.name ?? null })
-      if (apErr) {
-        console.error('[searchPlate] check_authorized_plate failed — falling through', apErr.message)
-      } else if (apCheck && (apCheck as { is_authorized: boolean }).is_authorized) {
-        const ap = apCheck as { is_authorized: boolean, property_name: string, label: string | null }
-        if (selectedProperty && ap.property_name?.trim().toLowerCase() !== selectedProperty.name?.trim().toLowerCase()) {
-          setSearching(false)
-          setResult({ status: 'otherproperty', data: { property: ap.property_name, label: ap.label } })
-          return
-        }
-        setSearching(false)
-        setResult({
-          status: 'authorized_plate',
-          data: { plate: clean, property: ap.property_name, label: ap.label },
-        })
-        return
-      }
-    }
-
-    // B230 Part B — CA cascade previously collapsed ALL is_active=false
-    // rows into 'expired' regardless of .status. Now splits on status:
-    //   'pending'   → 'pending'   (do-not-tow, permit approval pending)
-    //   'declined'  → 'declined'  (unauthorized, permit denied)
-    //   'expired' / other → 'expired'
-    // Excludes 'deactivated' explicitly (fall through to notfound) so
-    // deactivated permits don't leak as authorized-family states.
-    // Same safety-critical distinction the driver has made since B84.
-    const { data: expiredVeh } = await supabase.from('vehicles').select('*')
-      .ilike('plate', clean).eq('is_active', false).neq('status', 'deactivated').single()
-    if (expiredVeh) {
-      const inCompany = companyPropNames.includes((expiredVeh.property || '').toLowerCase())
-      if (inCompany) {
-        const resultStatus = expiredVeh.status === 'pending'  ? 'pending'
-                           : expiredVeh.status === 'declined' ? 'declined'
-                           : 'expired'
-        setSearching(false); setResult({ status: resultStatus, data: expiredVeh }); return
-      }
-    }
-
-    const propNames = properties.map((p: any) => p.name)
-
-    // B230 Part B — plate change under review (do-not-tow safety branch).
-    // Resident-submitted plate change awaiting PM decision. Matches on
-    // vehicle_plate_changes.new_plate + status='pending'; scoped to CA's
-    // portfolio properties (same shape as guest_authorizations below).
-    // Placed BEFORE guest_authorizations because a pending plate-change
-    // at a resident's own unit trumps a coincidental guest-auth match
-    // for the same plate. Mirrors driver's Slice 4 ordering.
-    const { data: pendingPc } = await supabase
-      .from('vehicle_plate_changes')
-      .select('id, vehicle_id, old_plate, new_plate, submitted_at, property')
-      .ilike('new_plate', clean)
-      .in('property', propNames)
-      .eq('status', 'pending')
-      .order('submitted_at', { ascending: false })
-      .limit(1)
-      .maybeSingle()
-    if (pendingPc) {
-      setSearching(false); setResult({ status: 'plate_under_review', data: pendingPc }); return
-    }
-
-    // B214 — guest_authorizations stage 2.5 of the enforcement cascade.
-    // CA-portal variant: scoped via .in('property', propNames) to ALL of the
-    // CA's company's properties (CA scans cross-property; driver's variant
-    // is single-property). Date predicate matches the table's primary index.
-    // .order(end_date desc).limit(1).maybeSingle() handles the overlap case
-    // (Finding 2) — surfaces the longer-running auth if two are simultaneously
-    // active for the same plate.
+    const propNames = properties.map((p: { name: string }) => p.name)
     const todayIso = new Date().toISOString().split('T')[0]
-    const { data: guestAuth } = await supabase
-      .from('guest_authorizations').select('*')
-      .ilike('plate', clean).in('property', propNames)
-      .eq('is_active', true).eq('status', 'active')
-      .lte('start_date', todayIso).gte('end_date', todayIso)
-      .order('end_date', { ascending: false })
-      .limit(1).maybeSingle()
-    if (guestAuth) {
-      setSearching(false); setResult({ status: 'guest_authorized', data: guestAuth }); return
+    const nowIso = new Date().toISOString()
+    const sameProp = (a: string | null | undefined, b: string | null | undefined) =>
+      (a ?? '').trim().toLowerCase() === (b ?? '').trim().toLowerCase()
+    const inCompany = (prop: string | null | undefined) =>
+      companyPropNames.includes((prop ?? '').toLowerCase())
+
+    // ── Every branch, in parallel, no early return ─────────────────
+    const [activeVehRes, apRes, inactiveVehRes, pendingPcRes, guestAuthRes, passRes] = await Promise.all([
+      supabase.from('vehicles').select('*')
+        .ilike('plate', clean).eq('is_active', true)
+        .order('id', { ascending: false }).limit(1),
+      supabase.rpc('check_authorized_plate', { p_plate: clean, p_property: selectedProperty?.name ?? null }),
+      // ORDER + LIMIT, never .single(). Multiple inactive rows per plate
+      // is the normal shape, not an error condition.
+      supabase.from('vehicles').select('*')
+        .ilike('plate', clean).eq('is_active', false).neq('status', 'deactivated')
+        .order('id', { ascending: false }).limit(10),
+      supabase.from('vehicle_plate_changes')
+        .select('id, vehicle_id, old_plate, new_plate, submitted_at, property')
+        .ilike('new_plate', clean).in('property', propNames).eq('status', 'pending')
+        .order('submitted_at', { ascending: false }).limit(1),
+      supabase.from('guest_authorizations').select('*')
+        .ilike('plate', clean).in('property', propNames)
+        .eq('is_active', true).eq('status', 'active')
+        .lte('start_date', todayIso).gte('end_date', todayIso)
+        .order('end_date', { ascending: false }).limit(1),
+      // Latest-expiring pass wins. Two live passes for one plate became
+      // routine on 2026-10-17 when renewal started creating a new row
+      // while the previous one was still unexpired.
+      supabase.from('visitor_passes').select('*')
+        .ilike('plate', clean).eq('is_active', true).gt('expires_at', nowIso)
+        .in('property', propNames)
+        .order('expires_at', { ascending: false }).limit(1),
+    ])
+
+    const first = <T,>(r: { data: T[] | null }): T | null => (r.data && r.data.length > 0 ? r.data[0] : null)
+    const activeVehRow = first<Record<string, unknown>>(activeVehRes)
+    const activeVeh = activeVehRow && inCompany(activeVehRow.property as string) ? activeVehRow : null
+    const apCheck = apRes.error ? null : (apRes.data as { is_authorized: boolean; property_name: string; label: string | null } | null)
+    const ap = apCheck && apCheck.is_authorized ? apCheck : null
+    if (apRes.error) console.error('[searchPlate] check_authorized_plate failed — falling through', apRes.error.message)
+
+    const inactiveRows = ((inactiveVehRes.data ?? []) as Record<string, unknown>[])
+      .filter(r => inCompany(r.property as string))
+    const pendingVehRow = inactiveRows.find(r => r.status === 'pending') ?? null
+    const pendingPc = first<Record<string, unknown>>(pendingPcRes)
+    const guestAuth = first<Record<string, unknown>>(guestAuthRes)
+    const passData  = first<Record<string, unknown>>(passRes)
+
+    // ── otherproperty, decided BEFORE the verdict ──────────────────
+    // A CA scans across the whole portfolio, so "authorized, but not at
+    // the property you are looking at" is its own answer and is NOT
+    // protective (doNotTow is false on that meta). Preserved verbatim
+    // from the prior cascade: only the two vehicle-identity branches
+    // can produce it.
+    if (selectedProperty && activeVeh && !sameProp(activeVeh.property as string, selectedProperty.name)) {
+      setSearching(false); setResult({ status: 'otherproperty', data: activeVeh }); return
+    }
+    if (selectedProperty && !activeVeh && ap && !sameProp(ap.property_name, selectedProperty.name)) {
+      setSearching(false)
+      setResult({ status: 'otherproperty', data: { property: ap.property_name, label: ap.label } })
+      return
     }
 
-    // 🔴 .single() HERE RETURNED "NOT FOUND" FOR A COVERED GUEST. Two
-    // live passes for one plate made this error PGRST116 ("cannot
-    // coerce the result to a single JSON object"), the error was
-    // discarded, and the page rendered status 'notfound' — the Oct 17
-    // class of harm, a covered vehicle shown as uncovered. Two live
-    // passes became ROUTINE on 2026-10-17, when a renewal started
-    // creating a new row while the previous one was still unexpired.
-    //
-    // Ordered by expires_at DESC so the pass that expires LATEST is the
-    // one reported, matching the driver lookup and pm_plate_lookup.
-    const { data: passData } = await supabase.from('visitor_passes').select('*')
-      .ilike('plate', clean).eq('is_active', true).gte('expires_at', new Date().toISOString())
-      .in('property', propNames)
-      .order('expires_at', { ascending: false }).limit(1).maybeSingle()
+    // ── The verdict — shared order, live grants first ──────────────
+    const verdict = pickVerdict({
+      activeVeh:       !!activeVeh,
+      authorizedPlate: !!ap,
+      pendingVeh:      !!pendingVehRow,
+      pendingPc:       !!pendingPc,
+      guestAuth:       !!guestAuth,
+      livePass:        !!passData,
+      // The CA surface has no do-not-tow or prohibition branch; both are
+      // in the shared order for parity with pm_plate_lookup.
+    })
+
+    const verdictData: unknown =
+      verdict.sourceBranch === 'activeVeh'       ? activeVeh
+    : verdict.sourceBranch === 'authorizedPlate' ? { plate: clean, property: ap?.property_name, label: ap?.label }
+    : verdict.sourceBranch === 'pendingVeh'      ? pendingVehRow
+    : verdict.sourceBranch === 'pendingPc'       ? pendingPc
+    : verdict.sourceBranch === 'guestAuth'       ? guestAuth
+    : verdict.sourceBranch === 'livePass'        ? passData
+    : null
+
+    // History: every inactive row that did NOT become the verdict.
+    // The CA surface has no composite block like the driver's, so this
+    // renders as one line under the verdict. It exists so that removing
+    // the declined/expired HEADLINES does not also remove the fact —
+    // a CA looking at NO PERMIT FOUND still needs to see that a
+    // registration was declined here. Deduped by label: six declined
+    // rows for one plate is a real shape at A1.
+    const history: { label: string; plate: string }[] = []
+
+    // 🔴 LIVE grants that did not win the verdict go here FIRST.
+    // Caught by replaying SYF4481 against production: a pending vehicle
+    // plus a live pass correctly read REGISTRATION PENDING, and the pass
+    // then appeared nowhere on the CA screen. The driver already lists
+    // it (alsoOnRecord carries every non-headline branch); the CA, which
+    // had no composite block at all, would have dropped it. Showing the
+    // protective verdict while hiding the other protective fact is a
+    // smaller version of the bug this commit exists to fix.
+    if (verdict.sourceBranch !== 'activeVeh' && activeVeh)
+      history.push({ label: 'Authorized (resident vehicle)', plate: String(activeVeh.plate ?? clean) })
+    if (verdict.sourceBranch !== 'pendingPc' && pendingPc)
+      history.push({ label: 'Plate change under review', plate: String(pendingPc.new_plate ?? clean) })
+    if (verdict.sourceBranch !== 'guestAuth' && guestAuth)
+      history.push({ label: 'Guest authorized', plate: String(guestAuth.plate ?? clean) })
+    if (verdict.sourceBranch !== 'livePass' && passData)
+      history.push({ label: `Visitor pass · expires ${formatTimestamp(passData.expires_at as string)}`, plate: String(passData.plate ?? clean) })
+
+    for (const row of inactiveRows) {
+      if (row === pendingVehRow && verdict.sourceBranch === 'pendingVeh') continue
+      const t = inactiveVehicleHistoryType(row.status as string | null)
+      const label = t === 'vehicle_pending'  ? 'Registration pending'
+                  : t === 'vehicle_declined' ? 'Registration declined'
+                  : t === 'vehicle_expired'  ? 'Permit expired'
+                  : 'Inactive record'
+      if (history.some(h => h.label === label)) continue
+      history.push({ label, plate: String(row.plate ?? clean) })
+    }
 
     setSearching(false)
-    if (passData) setResult({ status: 'visitor', data: passData })
-    else setResult({ status: 'notfound' })
+    setResult({ status: verdict.status, data: verdictData as Record<string, unknown> | null, history })
   }
 
   async function submitViolation() {
@@ -5224,7 +5251,7 @@ export default function CompanyAdminPortal() {
                       {/* B71: authorized-plate override. Same flow as driver portal. */}
                       <button onClick={() => setDeclineModal({ authorizedAsList: ['resident'] })}
                         style={{ width:'100%', padding:'11px', background:'#1e2535', color:'#f59e0b', fontWeight:'bold', fontSize:'13px', border:'1px solid #f59e0b', borderRadius:'8px', cursor:'pointer', fontFamily:'Arial' }}>
-                        Issue Violation (location/manner override)
+                        Cite anyway (reason required)
                       </button>
                     </>
                   )}
@@ -5253,7 +5280,7 @@ export default function CompanyAdminPortal() {
                       </div>
                       <button onClick={() => setDeclineModal({ authorizedAsList: ['resident'] })}
                         style={{ width:'100%', padding:'11px', background:'#1e2535', color:'#f59e0b', fontWeight:'bold', fontSize:'13px', border:'1px solid #f59e0b', borderRadius:'8px', cursor:'pointer', fontFamily:'Arial' }}>
-                        Issue Violation (location/manner override)
+                        Cite anyway (reason required)
                       </button>
                     </>
                   )}
@@ -5289,7 +5316,7 @@ export default function CompanyAdminPortal() {
                       </div>
                       <button onClick={() => setDeclineModal({ authorizedAsList: ['guest'] })}
                         style={{ width:'100%', padding:'11px', background:'#1e2535', color:'#f59e0b', fontWeight:'bold', fontSize:'13px', border:'1px solid #f59e0b', borderRadius:'8px', cursor:'pointer', fontFamily:'Arial' }}>
-                        Issue Violation (location/manner override)
+                        Cite anyway (reason required)
                       </button>
                     </>
                   )}
@@ -5330,34 +5357,15 @@ export default function CompanyAdminPortal() {
                   {/* B230 Part B — declined permit (unauthorized, may tow —
                       but distinct from "expired" so oversight sees the
                       registration-denied context). */}
-                  {result.status === 'declined' && (
-                    <>
-                      <p style={{ color:'#f44336', fontWeight:'bold', fontSize:'16px', margin:'0 0 12px' }}>✗ PERMIT DECLINED</p>
-                      <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:'10px', marginBottom:'14px' }}>
-                        <div><span style={{ color:'#555', fontSize:'10px', textTransform:'uppercase' }}>Unit</span><br /><span style={{ color:'white', fontSize:'13px' }}>{result.data.unit ?? '—'}</span></div>
-                        <div><span style={{ color:'#555', fontSize:'10px', textTransform:'uppercase' }}>Property</span><br /><span style={{ color:'white', fontSize:'13px' }}>{result.data.property}</span></div>
-                        <div style={{ gridColumn:'span 2' }}><span style={{ color:'#555', fontSize:'10px', textTransform:'uppercase' }}>Vehicle</span><br /><span style={{ color:'white', fontSize:'13px' }}>{[result.data.year, result.data.color, result.data.make, result.data.model].filter(Boolean).join(' ') || '—'}</span></div>
-                      </div>
-                      <button onClick={() => setShowViolation(true)}
-                        style={{ width:'100%', padding:'11px', background:'#991b1b', color:'white', fontWeight:'bold', fontSize:'13px', border:'none', borderRadius:'8px', cursor:'pointer', fontFamily:'Arial' }}>
-                        Issue Violation
-                      </button>
-                    </>
-                  )}
-                  {result.status === 'expired' && (
-                    <>
-                      <p style={{ color:'#ff9800', fontWeight:'bold', fontSize:'16px', margin:'0 0 12px' }}>⚠ PERMIT EXPIRED</p>
-                      <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:'10px', marginBottom:'14px' }}>
-                        <div><span style={{ color:'#555', fontSize:'10px', textTransform:'uppercase' }}>Unit</span><br /><span style={{ color:'white', fontSize:'13px' }}>{result.data.unit}</span></div>
-                        <div><span style={{ color:'#555', fontSize:'10px', textTransform:'uppercase' }}>Space</span><br /><span style={{ color:'white', fontSize:'13px' }}>{result.data.space || '—'}</span></div>
-                        <div style={{ gridColumn:'span 2' }}><span style={{ color:'#555', fontSize:'10px', textTransform:'uppercase' }}>Vehicle</span><br /><span style={{ color:'white', fontSize:'13px' }}>{[result.data.year, result.data.color, result.data.make, result.data.model].filter(Boolean).join(' ') || '—'}</span></div>
-                      </div>
-                      <button onClick={() => setShowViolation(true)}
-                        style={{ width:'100%', padding:'11px', background:'#991b1b', color:'white', fontWeight:'bold', fontSize:'13px', border:'none', borderRadius:'8px', cursor:'pointer', fontFamily:'Arial' }}>
-                        Issue Violation
-                      </button>
-                    </>
-                  )}
+                  {/* 🔴 The 'declined' and 'expired' headline cards were
+                      REMOVED 2026-12-19. Neither can be a verdict any
+                      more: an inactive vehicle row is history, and the
+                      only inactive status that still ranks is 'pending'.
+                      A plate holding nothing but a dead row now reads
+                      NO PERMIT FOUND with the registration's fate on the
+                      history line below it. Left as dead render branches
+                      they would have been two more places capable of
+                      printing "⚠ PERMIT EXPIRED" over a live pass. */}
                   {result.status === 'visitor' && (
                     <>
                       {/* Spaces v1 PII sweep (Jose 2026-06-21): Visiting Unit
@@ -5372,7 +5380,7 @@ export default function CompanyAdminPortal() {
                       {/* B71: location/manner override on active visitor pass. */}
                       <button onClick={() => setDeclineModal({ authorizedAsList: ['visitor'] })}
                         style={{ width:'100%', padding:'11px', background:'#1e2535', color:'#f59e0b', fontWeight:'bold', fontSize:'13px', border:'1px solid #f59e0b', borderRadius:'8px', cursor:'pointer', fontFamily:'Arial' }}>
-                        Issue Violation (location/manner override)
+                        Cite anyway (reason required)
                       </button>
                     </>
                   )}
@@ -5391,6 +5399,22 @@ export default function CompanyAdminPortal() {
                         Issue Violation
                       </button>
                     </>
+                  )}
+                  {/* ── Also on record ───────────────────────────
+                      History, never a verdict. Rendered under whatever
+                      the verdict was, including under a live visitor
+                      pass: the point of the Dec 19 fix is that both
+                      facts are visible and the LIVE one is on top. */}
+                  {Array.isArray(result.history) && result.history.length > 0 && (
+                    <div style={{ marginTop:'12px', paddingTop:'10px', borderTop:'1px solid #2a2f3d' }}>
+                      <span style={{ color:'#555', fontSize:'10px', textTransform:'uppercase', letterSpacing:'0.05em' }}>Also on record</span>
+                      {result.history.map((h: { label: string; plate: string }) => (
+                        <div key={h.label} style={{ display:'flex', justifyContent:'space-between', gap:'10px', marginTop:'6px', opacity:0.7 }}>
+                          <span style={{ color:'white', fontFamily:'Courier New', fontSize:'13px', fontWeight:'bold' }}>{h.plate}</span>
+                          <span style={{ color:'#888', fontSize:'11px' }}>{h.label}</span>
+                        </div>
+                      ))}
+                    </div>
                   )}
                   {/* Fallback for unrecognized status. Without this, an
                       unknown status renders blank inside the container.

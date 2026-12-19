@@ -22,6 +22,7 @@ import { FEATURE_FLAGS } from '../lib/feature-flags'
 // decline-reason modal even when the headline itself is towable
 // (declined-vehicle + live-visitor-pass class; Green Acres arc).
 import { PLATE_STATUS_META, isDoNotTow, type PlateStatus } from '../lib/plate-status'
+import { pickVerdict, inactiveVehicleHistoryType } from '../lib/plate-verdict'
 // B71: decline-and-proceed interstitial for authorized-plate overrides.
 import DeclineReasonModal, { DeclineReason, DECLINE_REASON_LABELS, type AuthorizedAsValue } from '../components/DeclineReasonModal'
 // B66.5 commit 4.3: account-state gate (past_due banner + suspended/cancelled redirects).
@@ -61,6 +62,9 @@ type CompositeRecord =
   | { type: 'vehicle_pending';               data: { plate: string } }
   | { type: 'vehicle_declined';              data: { plate: string } }
   | { type: 'vehicle_expired';               data: { plate: string } }
+  // 2026-12-19 — an inactive row whose status we do NOT recognise.
+  // Replaces the old catch-all that labelled every such row 'expired'.
+  | { type: 'vehicle_inactive';              data: { plate: string } }
   | { type: 'plate_under_review';            data: { old_plate: string; new_plate: string; submitted_at: string } }
   | { type: 'guest_auth';                    data: { plate: string; start_date: string; end_date: string; non_resident_reason: string | null } }
   | { type: 'visitor_pass_live';             data: { plate: string; created_at: string; expires_at: string } }
@@ -92,6 +96,7 @@ const COMPOSITE_SORT_PRIORITY: Record<CompositeRecord['type'], number> = {
   vehicle_pending: 6,
   vehicle_declined: 7,
   vehicle_expired: 8,
+  vehicle_inactive: 8.5,
   plate_under_review: 9,
   visitor_pass_recently_expired: 10,
 }
@@ -118,6 +123,7 @@ function compositeTypeIsProtective(t: CompositeRecord['type']): boolean {
     case 'prohibited':
     case 'vehicle_declined':
     case 'vehicle_expired':
+    case 'vehicle_inactive':
     case 'visitor_pass_recently_expired':
       return false
   }
@@ -281,6 +287,18 @@ function buildSnapshotFromResult(result: {
         pushIfNew({ record_type: 'vehicle_declined', source_id: asStr(d.id), was_live_at_scan: false })
         break
       case 'vehicle_expired':
+        pushIfNew({ record_type: 'vehicle_expired', source_id: asStr(d.id), was_live_at_scan: false })
+        break
+      // 🔴 PERSISTED AS 'vehicle_expired', not as itself. violation_record_
+      // snapshots.record_type carries a CHECK constraint listing ten
+      // literals (20260803_violation_snapshot.sql:102) and
+      // 'vehicle_inactive' is not one of them. Inserting it would raise
+      // check_violation and FAIL THE WHOLE VIOLATION SUBMIT — for exactly
+      // the 68 unrecognised-status rows this change exists to handle.
+      // The UI distinction is what the Dec 19 ruling asked for; widening
+      // the constraint is a DB change that ruling excluded. was_live_at_
+      // scan=false is right either way: neither is a live grant.
+      case 'vehicle_inactive':
         pushIfNew({ record_type: 'vehicle_expired', source_id: asStr(d.id), was_live_at_scan: false })
         break
       case 'plate_under_review':
@@ -965,6 +983,8 @@ export default function DriverPortal() {
     // 2026-08-01 — created_at added for Active Passes + composite rows.
     const SAFE_VISITOR_PASS_COLS = 'plate, expires_at, created_at'
 
+    const INACTIVE_VEHICLE_ROW_CAP = 10
+
     const nowIso         = new Date().toISOString()
     const todayIso       = nowIso.split('T')[0]
     // Recently-expired visitor pass window — 6h back per spec. Narrow
@@ -1035,25 +1055,35 @@ export default function DriverPortal() {
       return { found: false, data: null, error: null }
     }
 
-    async function branchExpiredVeh(): Promise<BranchResult<Record<string, unknown>>> {
+    // 2026-12-19 — was branchExpiredVeh, and was the whole bug.
+    //
+    // It returned ONE row and that row became the headline, ranked above
+    // the live visitor pass. It is now history-only: nothing it returns
+    // can be a verdict except a status='pending' row, which pickVerdict
+    // ranks where the RPC ranks it.
+    //
+    // It also returns ALL the inactive rows now, not maybeSingle()'s
+    // newest one. These rows are NOT covered by vehicles_plate_norm_uniq
+    // (scoped to status IN (active, under_review)), so they repeat:
+    // measured 5 plates with multiple declined rows at A1, one with six.
+    // With a single newest-row read, a plate holding both a declined row
+    // and an older PENDING row reported only the declined one — losing a
+    // protective state to physical row order. Same class as the bug
+    // above it, one layer down.
+    async function branchInactiveVeh(): Promise<BranchResult<Record<string, unknown>[]>> {
       // Slice 5 — deactivated vehicles are NOT authorized; exclude them
       // so they fall through to notfound (unauthorized). Preserved.
       const { data, error } = await supabase
         .from('vehicles').select(SAFE_VEHICLE_COLS)
         .ilike('plate', clean).ilike('property', escapedTargetProp)
         .eq('is_active', false).neq('status', 'deactivated')
-        // 🔴 NOT COVERED BY vehicles_plate_norm_uniq. That index is
-        // scoped to status IN (active, under_review), so inactive rows
-        // can and do repeat: measured 5 plates with multiple declined
-        // rows at A1 today, one with six. Without an order+limit this
-        // maybeSingle() errored for exactly those plates and the branch
-        // degraded to "couldn't check" instead of reporting the
-        // registration. Newest row wins — the latest attempt is the one
-        // that describes the vehicle's current standing.
-        .order('id', { ascending: false }).limit(1)
-        .maybeSingle()
+        // Newest first, bounded. Not maybeSingle(): >1 row is the normal
+        // case here, and erroring on it degraded the branch to "couldn't
+        // check". The cap is well clear of the worst plate measured (6).
+        .order('id', { ascending: false }).limit(INACTIVE_VEHICLE_ROW_CAP)
       if (error) return { found: false, data: null, error }
-      return { found: !!data, data: data as Record<string, unknown> | null, error: null }
+      const rows = (data ?? []) as Record<string, unknown>[]
+      return { found: rows.length > 0, data: rows.length > 0 ? rows : null, error: null }
     }
 
     async function branchPendingPc(): Promise<BranchResult<{ id: string; old_plate: string; new_plate: string; submitted_at: string }>> {
@@ -1117,37 +1147,64 @@ export default function DriverPortal() {
     // even though the spec calls it "9th" — the fallthrough notfound is
     // a computed default, not a fetch). Each wraps its own error so
     // Promise.all never rejects.
-    const [dnt, activeVeh, authorizedPlate, expiredVeh, pendingPc, guestAuth, livePass, recentlyExpiredPass] = await Promise.all([
+    const [dnt, activeVeh, authorizedPlate, inactiveVeh, pendingPc, guestAuth, livePass, recentlyExpiredPass] = await Promise.all([
       branchDnt(),
       branchActiveVeh(),
       branchAuthorizedPlate(),
-      branchExpiredVeh(),
+      branchInactiveVeh(),
       branchPendingPc(),
       branchGuestAuth(),
       branchLivePass(),
       branchRecentlyExpiredPass(),
     ])
 
-    const results = { dnt, activeVeh, authorizedPlate, expiredVeh, pendingPc, guestAuth, livePass, recentlyExpiredPass }
+    const results = { dnt, activeVeh, authorizedPlate, inactiveVeh, pendingPc, guestAuth, livePass, recentlyExpiredPass }
 
-    // pickHeadline — Condition B. Do NOT change order.
-    type SourceBranch = keyof typeof results
-    function pickHeadline(): { status: string; data: unknown; sourceBranch: SourceBranch | null } {
-      if (results.dnt.found)             return { status: 'do_not_tow',         data: results.dnt.data,             sourceBranch: 'dnt' }
-      if (results.activeVeh.found)       return { status: 'authorized',         data: results.activeVeh.data,       sourceBranch: 'activeVeh' }
-      if (results.authorizedPlate.found) return { status: 'authorized_plate',   data: results.authorizedPlate.data, sourceBranch: 'authorizedPlate' }
-      if (results.expiredVeh.found) {
-        const s = (results.expiredVeh.data as { status?: string }).status
-        const status = s === 'pending' ? 'pending' : s === 'declined' ? 'declined' : 'expired'
-        return { status, data: results.expiredVeh.data, sourceBranch: 'expiredVeh' }
-      }
-      if (results.pendingPc.found)       return { status: 'plate_under_review', data: results.pendingPc.data,       sourceBranch: 'pendingPc' }
-      if (results.guestAuth.found)       return { status: 'guest_authorized',   data: results.guestAuth.data,       sourceBranch: 'guestAuth' }
-      if (results.livePass.found)        return { status: 'visitor',            data: results.livePass.data,        sourceBranch: 'livePass' }
-      // recentlyExpiredPass NEVER becomes headline (spec: alsoOnRecord only).
-      return { status: 'notfound', data: null, sourceBranch: null }
-    }
-    const headline = pickHeadline()
+    // ── The verdict ───────────────────────────────────────────────
+    //
+    // 🔴 The order now lives in app/lib/plate-verdict.ts, shared with the
+    // CA portal and gated against pm_plate_lookup's cascade by
+    // scripts/verify-plate-verdict.ts.
+    //
+    // What changed on 2026-12-19: the old pickHeadline() ranked ANY
+    // inactive vehicle row at position 4, above plate-under-review,
+    // guest auth and the live visitor pass. A deactivated row therefore
+    // beat a pass that was live for another 14 hours, and the screen
+    // offered a red Issue Violation on an authorized car (#605).
+    //
+    // Only a status='pending' inactive row can still be a verdict, and
+    // it keeps the rank the RPC gives it. Every other inactive row is
+    // history and goes to alsoOnRecord below.
+    //
+    // 🔴 A plate can hold BOTH a declined row and an older pending one.
+    // Find the pending row rather than inspecting the newest one, or
+    // row order decides whether a protective state exists.
+    const inactiveRows  = (results.inactiveVeh.data ?? []) as Record<string, unknown>[]
+    const pendingVehRow = inactiveRows.find(r => (r as { status?: string }).status === 'pending') ?? null
+
+    const headline = pickVerdict({
+      dnt:             results.dnt.found,
+      activeVeh:       results.activeVeh.found,
+      authorizedPlate: results.authorizedPlate.found,
+      pendingVeh:      !!pendingVehRow,
+      pendingPc:       results.pendingPc.found,
+      guestAuth:       results.guestAuth.found,
+      livePass:        results.livePass.found,
+      // `prohibited` is in the shared order for parity with the RPC; the
+      // driver cascade has no prohibition branch, so it never fires here.
+    })
+
+    // recentlyExpiredPass is NEVER a headline (alsoOnRecord only), which
+    // is why it is absent above rather than ranked last.
+    const headlineData: unknown =
+      headline.sourceBranch === 'dnt'             ? results.dnt.data
+    : headline.sourceBranch === 'activeVeh'       ? results.activeVeh.data
+    : headline.sourceBranch === 'authorizedPlate' ? results.authorizedPlate.data
+    : headline.sourceBranch === 'pendingVeh'      ? pendingVehRow
+    : headline.sourceBranch === 'pendingPc'       ? results.pendingPc.data
+    : headline.sourceBranch === 'guestAuth'       ? results.guestAuth.data
+    : headline.sourceBranch === 'livePass'        ? results.livePass.data
+    : null
 
     // Partial-failure detection — spec Condition A. Log the failed
     // branches (never raw errors to the user — driver sees the friendly
@@ -1171,8 +1228,8 @@ export default function DriverPortal() {
     // the surface honest: the missing data is enrichment, not one of
     // the 8 cascade branches.
     let enrichment: Record<string, unknown> = {}
-    if (headline.sourceBranch === 'activeVeh' || headline.sourceBranch === 'expiredVeh') {
-      const veh = headline.data as { resident_email?: string; status?: string; id?: string }
+    if (headline.sourceBranch === 'activeVeh' || headline.sourceBranch === 'pendingVeh') {
+      const veh = headlineData as { resident_email?: string; status?: string; id?: string }
       const { data: assignedSpacesRaw } = await supabase.rpc('derive_space_allowed_plates', {
         p_property:       selectedProperty,
         p_resident_email: veh?.resident_email,
@@ -1206,13 +1263,16 @@ export default function DriverPortal() {
     }
     if (headline.sourceBranch !== 'authorizedPlate' && results.authorizedPlate.found && results.authorizedPlate.data)
       alsoOnRecord.push({ type: 'authorized_plate', data: results.authorizedPlate.data })
-    if (headline.sourceBranch !== 'expiredVeh' && results.expiredVeh.found && results.expiredVeh.data) {
-      const v = results.expiredVeh.data as { plate: string; status?: string }
-      const t: 'vehicle_pending' | 'vehicle_declined' | 'vehicle_expired' =
-        v.status === 'pending' ? 'vehicle_pending'
-        : v.status === 'declined' ? 'vehicle_declined'
-        : 'vehicle_expired'
-      alsoOnRecord.push({ type: t, data: { plate: v.plate } })
+    // Every inactive row except the one that became the headline. Deduped
+    // by TYPE: six declined rows for one plate is a real shape at A1 and
+    // six identical history lines would bury the live grant above them —
+    // the same burial this commit exists to stop, by volume instead of
+    // by rank.
+    for (const row of inactiveRows) {
+      if (row === pendingVehRow && headline.sourceBranch === 'pendingVeh') continue
+      const t = inactiveVehicleHistoryType((row as { status?: string }).status)
+      if (alsoOnRecord.some(r => r.type === t)) continue
+      alsoOnRecord.push({ type: t, data: { plate: (row as { plate: string }).plate } })
     }
     if (headline.sourceBranch !== 'pendingPc' && results.pendingPc.found && results.pendingPc.data) {
       const pc = results.pendingPc.data
@@ -1246,7 +1306,7 @@ export default function DriverPortal() {
     setSearching(false)
     setResult({
       status:         headline.status,
-      data:           headline.data ? { ...(headline.data as object), ...enrichment } : null,
+      data:           headlineData ? { ...(headlineData as object), ...enrichment } : null,
       alsoOnRecord,
       partialFailure,
       anyProtective,
@@ -2520,6 +2580,10 @@ export default function DriverPortal() {
                   // reads as "verify before deciding" rather than "tow it."
                   // Fast-follow: consolidate onto PLATE_STATUS_META so this
                   // ternary retires entirely.
+                  // 'declined' and 'expired' entries removed 2026-12-19: neither
+                  // can be a verdict any more (pickVerdict cannot return them),
+                  // so they were dead branches that still described a towable
+                  // red card. Unknown statuses fall to the neutral default.
                   background:
                       result.status === 'do_not_tow'        ? '#0a1a08'
                     : result.status === 'authorized'        ? '#061406'
@@ -2529,8 +2593,6 @@ export default function DriverPortal() {
                     : result.status === 'visitor'           ? '#150f00'
                     : result.status === 'guest_authorized'  ? '#0a1628'
                     : result.status === 'otherproperty'     ? '#150f00'
-                    : result.status === 'declined'          ? '#140404'
-                    : result.status === 'expired'           ? '#140404'
                     : result.status === 'unauthorized'      ? '#140404'
                     : result.status === 'notfound'          ? '#140404'
                     : '#1e2535',
@@ -2543,8 +2605,6 @@ export default function DriverPortal() {
                     : result.status === 'visitor'           ? '#a16207'
                     : result.status === 'guest_authorized'  ? '#3b82f6'
                     : result.status === 'otherproperty'     ? '#a16207'
-                    : result.status === 'declined'          ? '#991b1b'
-                    : result.status === 'expired'           ? '#991b1b'
                     : result.status === 'unauthorized'      ? '#991b1b'
                     : result.status === 'notfound'          ? '#991b1b'
                     : '#3a4055'}`
@@ -2619,7 +2679,7 @@ export default function DriverPortal() {
                           opens the decline-reason interstitial first. */}
                       <button onClick={() => setDeclineModal({ authorizedAsList: ['resident'] })}
                         style={{ width: '100%', padding: '11px', background: '#1e2535', color: '#f59e0b', fontWeight: 'bold', fontSize: '13px', border: '1px solid #f59e0b', borderRadius: '8px', cursor: 'pointer', fontFamily: 'Arial' }}>
-                        Issue Violation (location/manner override)
+                        Cite anyway (reason required)
                       </button>
                     </>
                   )}
@@ -2647,7 +2707,7 @@ export default function DriverPortal() {
                       </div>
                       <button onClick={() => setDeclineModal({ authorizedAsList: ['resident'] })}
                         style={{ width: '100%', padding: '11px', background: '#1e2535', color: '#f59e0b', fontWeight: 'bold', fontSize: '13px', border: '1px solid #f59e0b', borderRadius: '8px', cursor: 'pointer', fontFamily: 'Arial' }}>
-                        Issue Violation (location/manner override)
+                        Cite anyway (reason required)
                       </button>
                     </>
                   )}
@@ -2747,12 +2807,19 @@ export default function DriverPortal() {
                       </div>
                       <button onClick={() => setDeclineModal({ authorizedAsList: ['guest'] })}
                         style={{ width: '100%', padding: '11px', background: '#1e2535', color: '#f59e0b', fontWeight: 'bold', fontSize: '13px', border: '1px solid #f59e0b', borderRadius: '8px', cursor: 'pointer', fontFamily: 'Arial' }}>
-                        Issue Violation (location/manner override)
+                        Cite anyway (reason required)
                       </button>
                     </>
                   )}
 
-                  {(result.status === 'pending' || result.status === 'declined' || result.status === 'expired') && (
+                  {/* 🔴 PENDING ONLY as of 2026-12-19. 'declined' and
+                      'expired' can no longer be a headline at all — an
+                      inactive row is history and renders under "Also on
+                      record". The verdict for a plate holding nothing but
+                      a dead row is notfound, which is what it always
+                      meant. Status is read for copy, never for ranking;
+                      ranking is pickVerdict's alone. */}
+                  {result.status === 'pending' && (
                     <>
                       {/* Spaces v1.1 commit 5: Unit field REMOVED (closes B225's
                           deferred sub-line — Q5 narrow drops `unit` from the
@@ -2761,9 +2828,7 @@ export default function DriverPortal() {
                           field updated to consume _assigned_spaces array.
                           Vehicle stays. */}
                       <p style={{ color: '#ff9800', fontWeight: 'bold', fontSize: '16px', margin: '0 0 12px' }}>
-                        {result.status === 'pending' ? 'AWAITING MANAGER APPROVAL'
-                          : result.status === 'declined' ? 'REGISTRATION DECLINED'
-                          : '⚠ PERMIT EXPIRED'}
+                        AWAITING MANAGER APPROVAL
                       </p>
                       <div style={{ marginBottom: '14px' }}>
                         <span style={{ color: '#555', fontSize: '10px', textTransform: 'uppercase' }}>Vehicle</span><br />
@@ -2787,7 +2852,7 @@ export default function DriverPortal() {
                             same render block but same-class label ambiguity
                             filed as backlog (do NOT fix here). */}
                         <span style={{ color: '#555', fontSize: '10px', textTransform: 'uppercase' }}>
-                          {result.status === 'pending' ? "Resident's Space" : 'Space'}
+                          Resident&rsquo;s Space
                         </span>
                         {(!result.data._assigned_spaces || result.data._assigned_spaces.length === 0) ? (
                           <div style={{ color: '#aaa', fontSize: '13px', marginTop: '3px' }}>—</div>
@@ -2808,9 +2873,17 @@ export default function DriverPortal() {
                           overrides when the pending headline hid a live
                           visitor pass. anyProtective is computed once in
                           searchPlate; this button consults it. */}
+                      {/* 🔴 NEUTRAL, not the red primary. pending is a
+                          protective status (isDoNotTow TRUE): the resident
+                          HAS submitted this vehicle and is waiting on the
+                          office. A red primary button on a protective card
+                          reads as the recommended action, which is the
+                          thing that put a violation on an authorized car.
+                          Still routes through issueViolationOrOverride, so
+                          the decline-reason modal opens exactly as before. */}
                       <button onClick={issueViolationOrOverride}
-                        style={{ width: '100%', padding: '11px', background: '#991b1b', color: 'white', fontWeight: 'bold', fontSize: '13px', border: 'none', borderRadius: '8px', cursor: 'pointer', fontFamily: 'Arial' }}>
-                        Issue Violation
+                        style={{ width: '100%', padding: '11px', background: '#1e2535', color: '#f59e0b', fontWeight: 'bold', fontSize: '13px', border: '1px solid #f59e0b', borderRadius: '8px', cursor: 'pointer', fontFamily: 'Arial' }}>
+                        Cite anyway (reason required)
                       </button>
                     </>
                   )}
@@ -2868,7 +2941,7 @@ export default function DriverPortal() {
                           location/manner violations (fire lane, etc.) still apply. */}
                       <button onClick={() => setDeclineModal({ authorizedAsList: ['visitor'] })}
                         style={{ width: '100%', padding: '11px', background: '#1e2535', color: '#f59e0b', fontWeight: 'bold', fontSize: '13px', border: '1px solid #f59e0b', borderRadius: '8px', cursor: 'pointer', fontFamily: 'Arial' }}>
-                        Issue Violation (location/manner override)
+                        Cite anyway (reason required)
                       </button>
                     </>
                   )}
@@ -2964,6 +3037,12 @@ export default function DriverPortal() {
                           case 'vehicle_pending':          return { ...PLATE_STATUS_META.pending,           opacity: 1 }
                           case 'vehicle_declined':         return { ...PLATE_STATUS_META.declined,          opacity: 1 }
                           case 'vehicle_expired':          return { ...PLATE_STATUS_META.expired,           opacity: 1 }
+                          // Greyed like recently-expired, not red like a
+                          // decision: we know the registration is not
+                          // live and we do NOT know why. Styling it red
+                          // would reassert the confidence the old
+                          // catch-all 'expired' label faked.
+                          case 'vehicle_inactive':         return { bg: '#0a0d14', border: '#2a2f3d', color: '#888', opacity: 0.7 }
                           case 'plate_under_review':       return { ...PLATE_STATUS_META.plate_under_review,opacity: 1 }
                           case 'guest_auth':               return { ...PLATE_STATUS_META.guest_authorized,  opacity: 1 }
                           case 'visitor_pass_live':        return { ...PLATE_STATUS_META.visitor,           opacity: 1 }
@@ -3017,6 +3096,10 @@ export default function DriverPortal() {
                         case 'vehicle_expired':
                           plateText = r.data.plate
                           detail = 'Permit expired'
+                          break
+                        case 'vehicle_inactive':
+                          plateText = r.data.plate
+                          detail = 'Inactive record'
                           break
                         case 'plate_under_review':
                           plateText = r.data.new_plate
