@@ -19,9 +19,35 @@ Apply in order. Run each step's verification before the next. 🔴 marks a step 
 | **3** | `wip-partb_step3_corrections_reader.sql` | `wip-partb_step3_corrections_reader_verification.sql` | CA-only history reader. New function. |
 | **4a** | `wip-partb_step4a_public_correction_view.sql` | covered by step 4b's `CV.1` | New helper. Granted to **nobody** on purpose. Nothing to check on its own beyond existence. |
 | **4b pre** | `wip-partb_step4b_ticket_readers_preflight.sql` | — it *is* the pre-flight | 🔴 **Read-only. Run before 4b.** Prints `body_md5` per reader — compare against your backups. Both must say `✅ READY`. |
-| **4b** | `wip-partb_step4b_ticket_readers.sql` | `wip-partb_step4b_ticket_readers_verification.sql` | 🔴 **Patches two live bodies** — the motorist ticket and the PM summary. |
+| **4b** | `wip-partb_step4b_ticket_readers.sql` | 🔴 `wip-partb_step4b_ticket_readers_verification_v2.sql` | 🔴 **Patches two live bodies** — the motorist ticket and the PM summary. **Use v2**; v1 reported a false failure (below). |
 
 **Code ships after step 4b, not before** — the UI reads keys that step 4b adds.
+
+### 🔴 v1 of 4b's verification reported a false failure — use v2
+
+v1's CV.4 asserted `corrections_view` at the **top level** of
+`get_violation_by_view_token`'s payload and failed with
+*"carries NO corrections_view key. Keys present: photos, violation."*
+
+The patch was fine; the check was wrong. That reader returns a **nested**
+payload — `{violation: {...}, photos: [...]}` — which
+`app/ticket/view/[token]/page.tsx:94` has always destructured that way.
+The patch anchors on `observed_at`, which lives *inside* the violation
+object, so `corrections_view` landed beside it, which is where it
+belongs. `get_pm_ticket_summary` returns a **flat** object, so its key
+genuinely is top level. v2 resolves the container first and prints which
+shape it found.
+
+The "20 keys and no observed_at" measurement from Dec 21 that shaped v1
+was taken on that inner object and then carried forward as though it were
+the whole payload. That is where the error came from.
+
+### On `body_md5` and this morning's backups
+
+The pre-flight's md5 will **not** match a backup taken before Dec 21,
+because the Dec 20 batch's step 5 rewrote both readers that day. Fresh
+backups taken immediately before 4b are the right reference, which is
+what Jose did.
 
 ### Two things to know before you start
 
