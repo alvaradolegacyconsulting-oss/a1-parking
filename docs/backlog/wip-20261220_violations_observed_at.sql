@@ -32,11 +32,16 @@
 -- the column guard. The CA correction RPC is Commit 3
 -- (wip-20261220_violation_observed_at_correction.sql).
 --
--- 🔴 OLD ROWS STAY NULL. `ADD COLUMN` with no DEFAULT leaves all 270
--- existing rows NULL; `SET DEFAULT now()` afterwards applies only to
--- future inserts. Backfilling 270 rows with now() would assert an
--- observation time nobody observed. NULL means "not captured" and every
--- display renders the recorded time alone for those rows.
+-- 🔴 OLD ROWS STAY NULL, AND SO DOES THE COLUMN'S DEFAULT. `ADD COLUMN`
+-- with no DEFAULT leaves all 270 existing rows NULL, and this file then
+-- DROPs the default outright (see the ALTER below) rather than setting
+-- one. An earlier draft of this paragraph described `SET DEFAULT now()`;
+-- that was reversed before it was applied, because a default and the
+-- one-shot stamp (which requires observed_at IS NULL) cannot both be
+-- true — with a default every row is born non-null and every stamp is
+-- refused as already_set. Backfilling 270 rows with now() would in any
+-- case assert an observation time nobody observed. NULL means "not
+-- captured" and every display renders the recorded time alone.
 --
 -- ── WHY NO GRANT ON THIS COLUMN ─────────────────────────────────────
 -- 20260904_violations_column_grant_tightening.sql replaced the table-
