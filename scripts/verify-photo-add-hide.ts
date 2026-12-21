@@ -215,11 +215,28 @@ async function main() {
   const addOther = await otherS.rpc('add_violation_photo', {
     p_violation_id: vFresh, p_photo_url: URL_B,
   })
-  // OTHER_DRIVER's drivers.name is NULL in this tenant, which exercises
-  // the branch where absence must NOT read as a match.
+  // 🔴 SAY WHICH BRANCH THIS MEASURED. Either refusal is a correct
+  // outcome -- another driver does not get to add -- but they are
+  // different branches, and this tenant can only reach one of them.
+  // OTHER_DRIVER (legacy-driver@test.shieldmylot.com) has a NULL
+  // drivers.name, so the refusal comes from the blank-name guard, which
+  // exists so two NULLs cannot compare EQUAL. The COLLEAGUE branch --
+  // a named driver refused as not_the_issuing_driver, which is the case
+  // A1 actually runs, several drivers on one property -- is NOT
+  // exercised here, and a line that just says "another driver cannot
+  // add" hides that.
+  const otherKey = errKey(addOther)
   chk('another driver cannot add',
-      errKey(addOther) === 'not_the_issuing_driver' || errKey(addOther) === 'issuing_driver_unknown',
+      otherKey === 'not_the_issuing_driver' || otherKey === 'issuing_driver_unknown',
       `got ${JSON.stringify(addOther.data)}`)
+  if (otherKey === 'issuing_driver_unknown') {
+    console.log('   ⚠ measured the BLANK-NAME branch, not the colleague branch.')
+    console.log('     Test-LEGACY has two drivers and one of them (id 81) has drivers.name = NULL,')
+    console.log('     so not_the_issuing_driver is UNMEASURED on this tenant. Give id 81 a name, or')
+    console.log('     land created_by_user_id, and this becomes the real check.')
+  } else {
+    console.log('   ✓ measured the COLLEAGUE branch (a named driver refused as not the issuer).')
+  }
 
   // ── 3b. every other role (2026-12-20 ruling) ──────────────────────
   // 🔴 ADDING IS THE ISSUING DRIVER (24h) AND THE COMPANY ADMIN. FULL
@@ -254,11 +271,18 @@ async function main() {
   console.log('\n── 4. a voided violation ───────────────────────────────────')
   const vVoid = await makeCanary(driverS, `V${STAMP}`)
   await driverS.from('violations').update({ is_confirmed: true }).eq('id', vVoid).select('id')
+  // 🔴 p_void_reason, NOT p_reason. The same defect was fixed in
+  // verify-observed-time.ts earlier today: with the wrong name PostgREST
+  // returns PGRST202 "could not find the function
+  // public.void_violation(p_reason, p_violation_id)" and `data` is null,
+  // so the gate reported "could not void a canary (null)" and blamed the
+  // product for the gate's own typo. app/components/ViolationVoidDialog
+  // has always sent p_void_reason.
   const voidRes = await caS.rpc('void_violation', {
-    p_violation_id: vVoid, p_reason: 'canary — photo gate voided branch',
+    p_violation_id: vVoid, p_void_reason: 'canary — photo gate voided branch',
   })
   if ((voidRes.data as { ok?: boolean } | null)?.ok !== true) {
-    bail(`could not void a canary (${JSON.stringify(voidRes.data)}). The voided branch cannot be measured.`)
+    bail(`could not void a canary — data ${JSON.stringify(voidRes.data)}, error ${voidRes.error ? voidRes.error.code + ' ' + voidRes.error.message : 'none'}. The voided branch cannot be measured.`)
   }
   const addVoidedDriver = await driverS.rpc('add_violation_photo', {
     p_violation_id: vVoid, p_photo_url: URL_B,
