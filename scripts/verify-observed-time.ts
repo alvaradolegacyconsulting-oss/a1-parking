@@ -63,9 +63,20 @@ const chk = (n: string, ok: boolean, d = '') => {
   console.log(`${ok ? '✅' : '❌'} ${n}${d ? '\n       ' + d : ''}`)
 }
 
+// 🔴 THROWS, it does not process.exit(). exit() terminates the process
+// immediately: the .catch(cleanup) at the bottom never runs, and every
+// canary created before the bail is LEFT IN THE DATABASE. That happened
+// on 2026-12-21 — the run that bailed on the void_violation argument
+// name left violations 685 and 686 behind, and 686 was CONFIRMED WITH A
+// LIVE VIEW TOKEN, i.e. a reachable public ticket. uat.ts already threw
+// a sentinel for exactly this reason; these two gates did not.
+//
+// The message is printed here so the banner reads the same as before,
+// and the sentinel tells the catch not to print it twice.
+const SETUP_REPORTED = '__setup_failure_already_reported__'
 function bail(why: string): never {
   console.error(`\n❌ SETUP FAILED — NOTHING VERIFIED\n   ${why}\n`)
-  process.exit(2)
+  throw new Error(SETUP_REPORTED)
 }
 
 const made: number[] = []
@@ -574,6 +585,8 @@ main()
   })
   .catch(async (e) => {
     await cleanup()
-    console.error('\n❌ THREW — NOTHING FURTHER VERIFIED\n', e)
+    if ((e as Error)?.message !== SETUP_REPORTED) {
+      console.error('\n❌ THREW — NOTHING FURTHER VERIFIED\n', e)
+    }
     process.exit(2)
   })
