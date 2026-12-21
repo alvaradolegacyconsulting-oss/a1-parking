@@ -88,7 +88,8 @@
     "verify:claimpending": "tsx scripts/verify-claim-pending.ts",
     "verify:towreference": "tsx scripts/verify-tow-reference.ts",
     "verify:cascadestamp": "tsx scripts/verify-cascade-stamp.ts",
-    "uat": "tsx --env-file=.env.local scripts/uat.ts"
+    "uat": "tsx --env-file=.env.local scripts/uat.ts",
+    "verify:corrections": "tsx scripts/verify-violation-corrections.ts"
   },
   "dependencies": {
     "@react-email/components": "^1.0.12",
