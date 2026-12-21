@@ -1,6 +1,7 @@
 import { createClient } from '@supabase/supabase-js'
 import { displayTowReason } from '../../../lib/tow-reasons'
 import { formatTimestamp, observedRecordedFull } from '../../../lib/format-time'
+import { addedLaterLabel } from '../../../lib/violation-photos'
 import { formatTicketNumber } from '../../../lib/format-ticket-number'
 
 // Public read-only tow-ticket view (capability URL).
@@ -68,6 +69,13 @@ interface ViolationRow {
 interface PhotoRow {
   id: number
   photo_url: string
+  // Provenance, projected by get_violation_by_view_token from
+  // 2026-12-20. added_by_NAME only — never the email. This page is
+  // handed to the vehicle's owner, and an operator's email address is
+  // not part of a Chapter 2308 charges disclosure.
+  added_after_submit?: boolean | null
+  added_by_name?: string | null
+  added_at?: string | null
 }
 
 type RpcResult =
@@ -273,18 +281,23 @@ function TicketView({ violation: v, photos }: { violation: ViolationRow; photos:
                 marginTop: 8,
               }}
             >
-              {photos.map((p) => (
-                <img
-                  key={p.id}
-                  src={p.photo_url}
-                  alt=""
-                  style={{
-                    width: '100%',
-                    borderRadius: 4,
-                    border: '1px solid #ddd',
-                  }}
-                />
-              ))}
+              {photos.map((p) => {
+                const added = addedLaterLabel({ id: p.id, photo_url: p.photo_url, created_at: p.added_at, added_after_submit: p.added_after_submit, added_by_name: p.added_by_name })
+                return (
+                  <div key={p.id}>
+                    <img
+                      src={p.photo_url}
+                      alt=""
+                      style={{
+                        width: '100%',
+                        borderRadius: 4,
+                        border: '1px solid #ddd',
+                      }}
+                    />
+                    {added ? <div style={{ fontSize: 10, color: '#666', marginTop: 2 }}>{added}</div> : null}
+                  </div>
+                )
+              })}
             </div>
           </div>
         ) : null}

@@ -2,9 +2,12 @@
 import React, { useState, useEffect } from 'react'
 import { supabase } from '../supabase'
 import MediaRemovalDialog, { RemoverRole } from './MediaRemovalDialog'
+import PhotoHideDialog from './PhotoHideDialog'
+import AddViolationPhotoButton from './AddViolationPhotoButton'
 import ViolationVoidDialog from './ViolationVoidDialog'
 import { displayTowReason } from '../lib/tow-reasons'
 import { formatTimestamp } from '../lib/format-time'
+import { VIOLATION_PHOTO_SELECT, VIOLATION_VIDEO_SELECT, type PhotoRow, isPhotoVisible, isPhotoHidden, addedLaterLabel, hiddenLabel, photoErrorCopy } from '../lib/violation-photos'
 
 // B13/B18 Commit C2 — post-confirmation edit modal.
 // Reused by manager + CA portals. Opens with a known violationId,
@@ -80,6 +83,7 @@ export default function PostConfirmationEditModal({
   // violation". On success, refetch + close the entire modal so the
   // parent's list picks up the now-voided row.
   const [showVoidDialog, setShowVoidDialog] = useState(false)
+  const [hideTarget, setHideTarget] = useState<PhotoRow | null>(null)
 
   useEffect(() => {
     if (open && violationId != null) {
@@ -94,7 +98,7 @@ export default function PostConfirmationEditModal({
   async function load(id: number) {
     setLoading(true)
     const { data, error } = await supabase.from('violations')
-      .select('id, plate, violation_type, property, location, notes, driver_name, vehicle_color, vehicle_make, vehicle_model, created_at, observed_at, observed_at_corrected_at, voided_at, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
+      .select(`id, plate, violation_type, property, location, notes, driver_name, vehicle_color, vehicle_make, vehicle_model, created_at, observed_at, observed_at_corrected_at, voided_at, ${VIOLATION_PHOTO_SELECT}, ${VIOLATION_VIDEO_SELECT}`)
       .eq('id', id)
       .single()
     setLoading(false)
@@ -103,8 +107,8 @@ export default function PostConfirmationEditModal({
       setViolation(null)
       return
     }
-    const activePhotos = ((data.photo_rows as { id: number; photo_url: string; removed_at: string | null }[] | null) || [])
-      .filter(p => !p.removed_at)
+    const activePhotos = ((data.photo_rows as PhotoRow[] | null) || [])
+      .filter(isPhotoVisible)
     const activeVideos = ((data.video_rows as { id: number; video_url: string; removed_at: string | null }[] | null) || [])
       .filter(v => !v.removed_at)
     setViolation({
@@ -252,12 +256,28 @@ export default function PostConfirmationEditModal({
                       style={{ width: '100%', aspectRatio: '1 / 1', objectFit: 'cover', borderRadius: '6px', border: '1px solid #2a2f3d', cursor: 'zoom-in', display: 'block' }}
                       onClick={() => window.open(p.url, '_blank')}
                       onError={e => { (e.target as HTMLImageElement).style.display = 'none' }} />
-                    <button
-                      onClick={(e) => { e.stopPropagation(); setRemovalTarget({ mediaType: 'photo', mediaId: p.id, mediaUrl: p.url }) }}
-                      aria-label="Remove photo"
-                      style={{ position: 'absolute', top: '4px', right: '4px', width: '22px', height: '22px', background: 'rgba(15,17,23,0.85)', border: '1px solid #3a4055', borderRadius: '50%', color: '#f44336', cursor: 'pointer', fontSize: '12px', padding: 0, lineHeight: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                      ✕
-                    </button>
+                    {/* 🔴 WAS a red ✕ writing removed_at, available to
+                        driver, manager, CA and admin alike — on a
+                        CONFIRMED violation. That is a delete after
+                        submission, which Jose's 2026-12-20 ruling closes:
+                        nobody deletes, the company admin hides with a
+                        reason, and it stays on file.
+
+                        A driver or manager now gets no control here at
+                        all. The removal path is NOT merely hidden from
+                        them — removed_at is the driver's PRE-CONFIRM
+                        discard, and this modal only ever opens on
+                        confirmed violations, so there was never a
+                        legitimate use for it on this screen. */}
+                    {(userRole === 'company_admin' || userRole === 'admin') && (
+                      <button
+                        onClick={(e) => { e.stopPropagation(); setHideTarget({ id: p.id, photo_url: p.url }) }}
+                        aria-label="Hide photo"
+                        title="Hide this photo"
+                        style={{ position: 'absolute', top: '4px', right: '4px', width: '22px', height: '22px', background: 'rgba(15,17,23,0.85)', border: '1px solid #3a4055', borderRadius: '50%', color: '#C9A227', cursor: 'pointer', fontSize: '11px', padding: 0, lineHeight: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                        🚫
+                      </button>
+                    )}
                   </span>
                 ))}
               </div>
@@ -300,6 +320,14 @@ export default function PostConfirmationEditModal({
                 🚫 Void this violation
               </button>
             )}
+            {/* Add a photo. The RPC decides who may: the issuing driver
+                within 24 hours of the recorded time, a company admin at
+                any time. Offered to every role that opens this modal
+                precisely so the refusal comes from the server with a
+                reason, rather than from a render guard with silence. */}
+            {violation && !violation.voided_at && (
+              <AddViolationPhotoButton violationId={violation.id} onAdded={() => void load(violation.id)} />
+            )}
             <button onClick={onClose}
               style={{ width: '100%', padding: '12px', background: '#1e2535', color: '#aaa', fontSize: '13px', fontWeight: 'bold', border: '1px solid #3a4055', borderRadius: '8px', cursor: 'pointer', fontFamily: 'Arial' }}>
               Close
@@ -327,6 +355,17 @@ export default function PostConfirmationEditModal({
               setShowVoidDialog(false)
               onClose()
             }}
+          />
+        )}
+
+        {hideTarget && violation && (
+          <PhotoHideDialog
+            open={true}
+            photo={hideTarget}
+            violationId={violation.id}
+            userEmail={userEmail}
+            onCancel={() => setHideTarget(null)}
+            onHidden={() => { setHideTarget(null); void load(violation.id) }}
           />
         )}
 
