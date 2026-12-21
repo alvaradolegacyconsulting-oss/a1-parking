@@ -27,7 +27,7 @@
 //
 // Usage: npx tsx --env-file=.env.local scripts/verify-photo-add-hide.ts
 
-import { createClient } from '@supabase/supabase-js'
+import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { sessionAs } from './lib/smoke-auth'
 
 const db = createClient(
@@ -79,7 +79,10 @@ for (const sig of ['SIGINT', 'SIGTERM'] as const) {
 }
 
 async function makeCanary(
-  session: Awaited<ReturnType<typeof sessionAs>>,
+  // 🔴 The CLIENT, not SessionAsResult. sessionAs returns a wrapper and
+  // the callers pass `.client`; typing this as the wrapper is what let
+  // `session.rpc(...)` compile here while failing at run time.
+  session: SupabaseClient,
   plateSuffix: string,
 ): Promise<number> {
   const r = await session.rpc('driver_create_violation_with_snapshot', {
@@ -162,9 +165,13 @@ async function main() {
   console.log(`✅ actors: driver ${DRIVER}, other ${OTHER_DRIVER}, CA ${CA}`)
   console.log(`           manager ${MANAGER}, leasing ${LEASING}, resident ${RESIDENT}`)
 
-  const driverS = await sessionAs(DRIVER)
-  const otherS = await sessionAs(OTHER_DRIVER)
-  const caS = await sessionAs(CA)
+  // 🔴 .client, NOT the SessionAsResult wrapper. See the same fix in
+  // verify-observed-time.ts: scripts/ is excluded from tsconfig, so tsc
+  // never saw `.rpc` on the wrapper, and these lines had never executed
+  // because every run exited 2 at the unapplied-schema preflight.
+  const driverS = (await sessionAs(DRIVER)).client
+  const otherS = (await sessionAs(OTHER_DRIVER)).client
+  const caS = (await sessionAs(CA)).client
 
   // ── 1-2. the 24-hour driver window ────────────────────────────────
   console.log('\n── 1-2. the driver window, at 23h and at 25h ───────────────')
@@ -229,7 +236,7 @@ async function main() {
   for (const [label, email] of [
     ['a manager', MANAGER], ['a leasing agent', LEASING], ['a resident', RESIDENT],
   ] as const) {
-    const sess = await sessionAs(email)
+    const sess = (await sessionAs(email)).client
     const r = await sess.rpc('add_violation_photo', {
       p_violation_id: vFresh, p_photo_url: URL_B,
     })
@@ -293,7 +300,7 @@ async function main() {
   for (const [label, email] of [
     ['a manager', MANAGER], ['a leasing agent', LEASING], ['a resident', RESIDENT],
   ] as const) {
-    const sess = await sessionAs(email)
+    const sess = (await sessionAs(email)).client
     const r = await sess.rpc('hide_violation_photo', {
       p_photo_id: photoA, p_reason: `${label} should not be able to do this`,
     })
@@ -391,7 +398,7 @@ async function main() {
   for (const [label, email] of [
     ['a manager', MANAGER], ['a leasing agent', LEASING], ['a resident', RESIDENT],
   ] as const) {
-    const sess = await sessionAs(email)
+    const sess = (await sessionAs(email)).client
     const r = await sess.rpc('unhide_violation_photo', { p_photo_id: photoA })
     chk(`🔴 ${label} cannot unhide`, errKey(r) === 'role_not_authorized',
         `got ${JSON.stringify(r.data) || r.error?.message}`)

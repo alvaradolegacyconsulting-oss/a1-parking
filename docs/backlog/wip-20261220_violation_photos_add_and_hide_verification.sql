@@ -184,7 +184,7 @@ BEGIN
    WHERE table_name = 'violation_photos' AND action = 'VIOLATION_PHOTO_HIDDEN';
 
   IF v_hidden > v_audited THEN
-    RAISE EXCEPTION 'VQ.P5: % photos are hidden but only % have a VIOLATION_PHOTO_HIDDEN audit row. The difference was written WITHOUT the RPC — a direct PostgREST UPDATE through the row-level policies. Find them: SELECT id, violation_id, hidden_by, hidden_at FROM violation_photos WHERE hidden_at IS NOT NULL AND id NOT IN (SELECT record_id FROM audit_logs WHERE table_name = ''violation_photos'' AND action = ''VIOLATION_PHOTO_HIDDEN'');', v_hidden, v_audited;
+    RAISE EXCEPTION 'VQ.P5: % photos are hidden but only % have a VIOLATION_PHOTO_HIDDEN audit row. The difference was written WITHOUT the RPC — a direct PostgREST UPDATE through the row-level policies. Find them: SELECT id, violation_id, hidden_by, hidden_at FROM violation_photos WHERE hidden_at IS NOT NULL AND id::TEXT NOT IN (SELECT record_id FROM audit_logs WHERE table_name = ''violation_photos'' AND action = ''VIOLATION_PHOTO_HIDDEN'');', v_hidden, v_audited;
   END IF;
   RAISE NOTICE 'VQ.P5 ok — % hidden, % audited (unhidden rows keep their HIDDEN audit row, so audited >= hidden is expected)', v_hidden, v_audited;
 END $p5$;

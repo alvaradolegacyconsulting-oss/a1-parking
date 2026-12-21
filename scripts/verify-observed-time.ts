@@ -127,12 +127,18 @@ async function main() {
   }
   console.log(`✅ canary target: ${PROPERTY} @ ${COMPANY}, plate ${PLATE}`)
 
-  const driverSession = await sessionAs(DRIVER)
-  const caSession = await sessionAs(CA)
+  // 🔴 .client, NOT the result object. sessionAs returns
+  // SessionAsResult { client, ... }; calling .rpc on the wrapper threw
+  // "driverSession.rpc is not a function" on the FIRST run that got
+  // this far — every earlier run exited 2 at the unapplied-schema
+  // preflight above, so 20 call sites below had never executed once.
+  // scripts/ is outside the tsconfig include, so tsc did not see it.
+  const driverSession = (await sessionAs(DRIVER)).client
+  const caSession = (await sessionAs(CA)).client
   // Hoisted here from the correction section: the issuing-driver check
   // below needs it too, and a second sessionAs for the same address
   // would be a second login for no reason.
-  const otherSession = await sessionAs(OTHER_DRIVER)
+  const otherSession = (await sessionAs(OTHER_DRIVER)).client
 
   // ── A DRAFT, WRITTEN AS THE DRIVER'S OWN ──────────────────────────
   console.log('\n── 1-3. the driver window ──────────────────────────────────')
@@ -394,20 +400,38 @@ async function main() {
   console.log('\n── the history reader ──────────────────────────────────────')
   const hist = await caSession.rpc('get_violation_observed_at_history', { p_violation_id: vid })
   const histRows = (hist.data as { history?: unknown[] } | null)?.history ?? null
+  // 🔴 PRINT THE ERROR, NOT JUST THE DATA. A RAISE inside the function
+  // comes back as hist.error with hist.data null, so the first version
+  // of this line reported the whole failure as the single word "null"
+  // — true, useless, and it cost a round trip to find out that the real
+  // answer was 42883 operator does not exist: text = bigint.
+  const histErr = hist.error ? `${hist.error.code} ${hist.error.message}` : null
   chk('a CA can read the correction history',
       Array.isArray(histRows) && histRows.length === 1,
-      `got ${JSON.stringify(hist.data)}`)
+      histErr ? `RAISED ${histErr}` : `got ${JSON.stringify(hist.data)}`)
+  if (hist.error?.code === '42883' && /text = bigint/.test(hist.error.message)) {
+    console.log('   🔴 THIS IS THE KNOWN DEFECT: audit_logs.record_id is TEXT and the reader')
+    console.log('      compares it to a BIGINT. Apply the hotfix and re-run:')
+    console.log('      docs/backlog/wip-20261221_observed_at_history_record_id_cast.sql')
+  }
   const histAsDriver = await driverSession.rpc('get_violation_observed_at_history', { p_violation_id: vid })
   chk('a driver cannot read the correction history',
       (histAsDriver.data as { error?: string } | null)?.error === 'role_not_authorized')
 
   // ── VOIDED ────────────────────────────────────────────────────────
   console.log('\n── a voided violation ──────────────────────────────────────')
+  // 🔴 p_void_reason, NOT p_reason. The first version guessed p_reason by
+  // analogy with correct_violation_observed_at and got PGRST202 "could
+  // not find the function public.void_violation(p_reason,
+  // p_violation_id)" — which arrives as voided.error with data null, so
+  // the gate reported "could not void the canary (null)" and blamed the
+  // product for a mistake in the gate's own argument list.
   const voided = await caSession.rpc('void_violation', {
-    p_violation_id: vid, p_reason: 'canary cleanup — observed-time gate',
+    p_violation_id: vid, p_void_reason: 'canary cleanup — observed-time gate',
   })
   if ((voided.data as { ok?: boolean; error?: string } | null)?.ok !== true) {
-    console.log(`   ⚠ could not void the canary (${JSON.stringify(voided.data)}); the voided branch is NOT measured this run`)
+    const vErr = voided.error ? `RAISED ${voided.error.code} ${voided.error.message}` : JSON.stringify(voided.data)
+    console.log(`   ⚠ could not void the canary (${vErr}); the voided branch is NOT measured this run`)
     fails++
     console.log('❌ the voided branch could not be measured — treat this run as incomplete')
   } else {

@@ -190,20 +190,64 @@ const main = async () => {
   const db = createClient(g('NEXT_PUBLIC_SUPABASE_URL'), g('SUPABASE_SERVICE_ROLE_KEY'), { auth: { persistSession: false } })
 
   // 🔴 THE BASELINE IS 68, MEASURED 2026-12-20, AND IS NOT A TARGET OF
-  // ZERO. The ruling is no backfill, so these rows stay. What must not
-  // happen is MORE of them — which is what a reverted cascade site would
-  // produce.
+  // ZERO. The ruling is no backfill, so these rows stay.
+  //
+  // 🔴 BUT A RAW COUNT CANNOT BE THE FAILURE (corrected 2026-12-21).
+  // The first version failed whenever the count exceeded 68. It went to
+  // 70 the next morning — two A1 vehicles at Alden Park, deactivated in
+  // production by the code that is STILL DEPLOYED, because this fix sits
+  // on an unpushed branch. The gate was red for the one reason that is
+  // not a defect: the fix is not live yet. A gate that goes red on its
+  // own subject matter working as expected gets ignored, and then it is
+  // not a gate.
+  //
+  // So the count is REPORTED, and the hard failure is reserved for the
+  // shape only the NEW code can produce: is_active = false with
+  // status = 'active' AND a deactivated_at stamp. The old code writes no
+  // stamp at all, so it cannot make that row. A row with a stamp and the
+  // wrong status means the new cascade ran and still got it wrong, which
+  // is the actual regression this gate exists to catch — and it is
+  // detected on day one, deployed or not.
+  //
+  // Set CASCADE_BASELINE_ENFORCE=1 after the branch is deployed and the
+  // count has settled, and the raw growth becomes a hard failure too.
   const BASELINE = 68
   const q = await db.from('vehicles').select('id', { count: 'exact', head: true })
     .eq('is_active', false).eq('status', 'active')
+  const stamped = await db.from('vehicles')
+    .select('id, property, deactivated_at, deactivated_by')
+    .eq('is_active', false).eq('status', 'active').not('deactivated_at', 'is', null)
+
   if (q.error) {
     chk('the baseline count is readable', false, q.error.message)
+  } else if (stamped.error) {
+    // 🔴 A read error is not "none". Fail-closed needs a third outcome.
+    chk('the stamped-but-wrong-status read succeeded', false,
+      `${stamped.error.message} — cannot tell a new-code regression from an old-code row, so NOTHING is verified here`)
   } else {
     const n = q.count ?? -1
-    chk(`🔴 no NEW status='active' + is_active=false rows (baseline ${BASELINE})`, n <= BASELINE,
-      n > BASELINE
-        ? `${n} rows — ${n - BASELINE} more than the baseline. A cascade site is writing is_active alone again. Find them: SELECT id, property, created_at FROM vehicles WHERE is_active = false AND status = 'active' ORDER BY created_at DESC;`
-        : `${n} rows${n < BASELINE ? ` (${BASELINE - n} fewer — someone cleaned up, which the ruling did not ask for)` : ' — unchanged'}`)
+    const bad = stamped.data ?? []
+    const enforce = process.env.CASCADE_BASELINE_ENFORCE === '1'
+
+    // The real regression test, live from day one.
+    chk("🔴 no row carries a deactivated_at stamp with status='active'",
+      bad.length === 0,
+      bad.length
+        ? `${bad.length} row(s) — ${bad.slice(0, 5).map(r => `id ${r.id} @ ${r.property} by ${r.deactivated_by ?? 'NULL'}`).join('; ')}. Only the NEW cascade writes deactivated_at, so this is the new code setting the stamp and leaving status wrong.`
+        : 'the old code wrote no stamp at all, so any such row would be the new cascade misbehaving')
+
+    if (n > BASELINE && !enforce) {
+      console.log(`   ⚠ ${n} rows — ${n - BASELINE} more than the 2026-12-20 baseline of ${BASELINE}.`)
+      console.log('      EXPECTED while this branch is unpushed: production still runs the pre-fix cascade,')
+      console.log('      so every resident removal adds one. Not counted as a failure. After deploy, re-baseline')
+      console.log('      and run with CASCADE_BASELINE_ENFORCE=1 to make growth fail.')
+      console.log("      SELECT id, property, created_at FROM vehicles WHERE is_active = false AND status = 'active' ORDER BY created_at DESC;")
+    } else {
+      chk(`🔴 no NEW status='active' + is_active=false rows (baseline ${BASELINE}, enforced)`, n <= BASELINE,
+        n > BASELINE
+          ? `${n} rows — ${n - BASELINE} more than the baseline, and CASCADE_BASELINE_ENFORCE is set. A cascade site is writing is_active alone again.`
+          : `${n} rows${n < BASELINE ? ` (${BASELINE - n} fewer — someone cleaned up, which the ruling did not ask for)` : ' — unchanged'}`)
+    }
   }
 
   console.log(fails ? `\n❌ ${fails} FAILURE(S).` : '\n✅ all green — the stamp is written at every cascade site.')

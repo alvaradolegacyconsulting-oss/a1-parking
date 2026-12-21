@@ -54,12 +54,30 @@ const chk = (n: string, ok: boolean, d = '') => {
 // "UAT ERRORED — treat as NOTHING VERIFIED: not applied", which reads
 // like two problems.
 const ALREADY_REPORTED = 'uat:already-reported'
-const bail = (why: string): never => {
+// 🔴 EXPLICIT VARIABLE ANNOTATION, not just a `: never` return. TS
+// only treats a never-returning function as a control-flow assertion
+// when the VARIABLE carries the type, so without this every `.data`
+// read after a bail() reported "possibly null" — twelve false errors
+// that would bury a real one.
+const bail: (why: string) => never = (why: string): never => {
   console.error(`\n❌ SETUP FAILED — NOTHING VERIFIED: ${why}`)
   throw new Error(ALREADY_REPORTED)
 }
 const errKey = (r: { data: unknown; error: { message?: string } | null }): string | null =>
   (r.data as { error?: string } | null)?.error ?? (r.error?.message ?? null)
+
+// 🔴 ASSERT THE REFUSAL, NOT THE TRANSPORT. These RPCs refuse by
+// RETURNING jsonb_build_object('error', '<key>'); they do not RAISE. The
+// first version of the history checks tested `h.error.message`, so a
+// correct refusal that arrived as DATA was reported as a failure —
+// "NO ERROR, data={"error":"role_not_authorized"}" — three times in
+// step 3 and once in step 8. Whether a refusal travels as a returned
+// object or as a RAISE is a shape decision that can change; that the
+// caller was refused is the thing under test.
+const refused = (r: { data: unknown; error: { message?: string } | null }, key: string): boolean => {
+  const k = errKey(r)
+  return k === key || new RegExp(key).test(k ?? '')
+}
 
 // ── cleanup ledger ──────────────────────────────────────────────────
 const made = { violations: [] as number[], photos: [] as number[], passes: [] as number[], prohibitions: [] as number[], context: [] as number[] }
@@ -75,6 +93,32 @@ async function cleanup() {
     else if (got.length !== ids.length) {
       console.log(`   ⚠ cleanup ${table}: deleted ${got.length} of ${ids.length} (${ids.filter(i => !got.includes(i)).join(',')} remain)`)
     } else console.log(`   cleanup ${table}: ${got.length} removed`)
+  }
+  // 🔴 AUDIT ROWS FIRST, AND THEY ARE NOT OPTIONAL. audit_logs has no
+  // cascade and record_id is TEXT, so deleting a canary violation leaves
+  // its audit rows behind pointing at an id that no longer exists —
+  // which is CORRECT behaviour for an audit log and poison for any gate
+  // that counts them. Measured 2026-12-21: six runs left six orphan
+  // VIOLATION_OBSERVED_AT_CORRECTED rows, and the step-3 verification's
+  // C5 ("audit rows must equal marked violations") would have raised
+  // "6 audit rows but 0 marked violations" on a database where nothing
+  // was wrong. A gate that cries wolf because of the runner's own litter
+  // is worse than no gate.
+  if (made.violations.length) {
+    const keys = made.violations.map(String)
+    const r = await db.from('audit_logs').delete()
+      .eq('table_name', 'violations').in('record_id', keys).select('id, record_id')
+    if (r.error) console.log(`   ⚠ cleanup audit_logs: ${r.error.message}`)
+    else {
+      console.log(`   cleanup audit_logs: ${(r.data ?? []).length} removed`)
+      // Read back: the delete must leave none of this run's ids behind.
+      const back = await db.from('audit_logs').select('id, record_id')
+        .eq('table_name', 'violations').in('record_id', keys)
+      if (back.error) console.log(`   ⚠ cleanup audit_logs read-back failed: ${back.error.message}`)
+      else if ((back.data ?? []).length) {
+        console.log(`   ⚠ cleanup audit_logs: ${(back.data ?? []).length} row(s) SURVIVED — ${JSON.stringify(back.data)}`)
+      }
+    }
   }
   // Children before parents.
   await del('violation_photos', made.photos)
@@ -120,7 +164,7 @@ async function hasRpc(name: string, args: Record<string, unknown>): Promise<bool
   const r = await db.rpc(name, args)
   return !(r.error && /Could not find the function/i.test(r.error.message))
 }
-const notApplied = (what: string, file: string): never => {
+const notApplied: (what: string, file: string) => never = (what: string, file: string): never => {
   console.log(`\n⏳ NOT APPLIED — NOTHING VERIFIED: ${what}`)
   console.log(`   Apply ${file} first, then re-run this step.`)
   throw new Error(ALREADY_REPORTED)
@@ -224,10 +268,9 @@ const STEPS: Step[] = [
         chk(`3.12 ${role} cannot correct`, errKey(r) === 'role_not_authorized',
           `got ${JSON.stringify(r.data) || r.error?.message}`)
         const h = await s.client.rpc('get_violation_observed_at_history', { p_violation_id: v.id })
-        // 🔴 A RAISE comes back as r.error, not as data.error.
         chk(`3.13 ${role} cannot read the correction history`,
-          /role_not_authorized/.test(h.error?.message ?? ''),
-          h.error ? h.error.message : `NO ERROR, data=${JSON.stringify(h.data)}`)
+          refused(h, 'role_not_authorized'),
+          `got ${JSON.stringify(h.data) ?? ''}${h.error ? ' / RAISED ' + h.error.message : ''}`)
       }
       const dS = await sessionAs(DRIVER)
       const dr = await dS.client.rpc('correct_violation_observed_at', {
@@ -374,8 +417,8 @@ const STEPS: Step[] = [
         if (role === 'manager') {
           const h = await s.client.rpc('get_violation_tow_reference_history', { p_violation_id: v.id })
           chk('8.19 🔴 a manager cannot read the tow history',
-            /role_not_authorized/.test(h.error?.message ?? ''),
-            h.error ? h.error.message : `NO ERROR, data=${JSON.stringify(h.data)}`)
+            refused(h, 'role_not_authorized'),
+            `got ${JSON.stringify(h.data) ?? ''}${h.error ? ' / RAISED ' + h.error.message : ''}`)
         }
       }
 

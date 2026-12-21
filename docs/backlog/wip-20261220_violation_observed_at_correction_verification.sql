@@ -152,23 +152,46 @@ BEGIN
 END $c4$;
 
 
--- ── C5 — no correction has happened yet, and none can have ──────────
--- Run on a freshly applied migration this must be zero. If it is not,
--- something called the RPC before the UI shipped, which is worth seeing.
+-- ── C5 — the audit row and the marker move together ──────────────
+-- They are written in the same statement block, so one without the
+-- other means something wrote it that was not the RPC.
+--
+-- 🔴 COUNTED OVER VIOLATIONS THAT STILL EXIST (narrowed 2026-12-21).
+-- The first version compared ALL correction audit rows to all marked
+-- violations. audit_logs has no cascade, so a DELETED violation leaves
+-- its audit row behind pointing at an id that is gone — which is the
+-- whole purpose of an audit log, and not a defect. On 2026-12-21 six
+-- UAT canaries were created, corrected and deleted; this gate would
+-- then have raised "6 correction audit rows but 0 marked violations" on
+-- a database where nothing at all was wrong. An orphan is now COUNTED
+-- AND REPORTED rather than treated as tampering.
 DO $c5$
 DECLARE
-  v_rows   INT;
-  v_marked INT;
+  v_live    INT;
+  v_orphan  INT;
+  v_marked  INT;
 BEGIN
-  SELECT count(*) INTO v_rows FROM public.audit_logs
-   WHERE action = 'VIOLATION_OBSERVED_AT_CORRECTED';
+  SELECT count(*) INTO v_live
+    FROM public.audit_logs a
+   WHERE a.action = 'VIOLATION_OBSERVED_AT_CORRECTED'
+     AND EXISTS (SELECT 1 FROM public.violations v WHERE v.id::TEXT = a.record_id);
+
+  SELECT count(*) INTO v_orphan
+    FROM public.audit_logs a
+   WHERE a.action = 'VIOLATION_OBSERVED_AT_CORRECTED'
+     AND NOT EXISTS (SELECT 1 FROM public.violations v WHERE v.id::TEXT = a.record_id);
+
   SELECT count(*) INTO v_marked FROM public.violations
    WHERE observed_at_corrected_at IS NOT NULL;
 
-  IF v_rows <> v_marked THEN
-    RAISE EXCEPTION 'VQ.C5: % correction audit rows but % marked violations. These are written in the same statement block — a mismatch means one of them was written by something other than the RPC.', v_rows, v_marked;
+  IF v_live <> v_marked THEN
+    RAISE EXCEPTION 'VQ.C5: % correction audit rows against violations that still exist, but % marked violations. These are written in the same statement block — a mismatch means one of them was written by something other than the RPC. (% further audit row(s) point at deleted violations and are excluded from this comparison.)', v_live, v_marked, v_orphan;
   END IF;
-  RAISE NOTICE 'VQ.C5 ok — % corrections, % marked rows, in step', v_rows, v_marked;
+
+  IF v_orphan > 0 THEN
+    RAISE NOTICE 'VQ.C5 — % correction audit row(s) refer to violations that no longer exist. Expected after a canary run; an audit row outliving its row is the point. Not an error.', v_orphan;
+  END IF;
+  RAISE NOTICE 'VQ.C5 ok — % corrections on live violations, % marked rows, in step', v_live, v_marked;
 END $c5$;
 
 
