@@ -51,7 +51,7 @@
 -- exact ambiguity observedRecordedFull was written to prevent on a
 -- Chapter 2308 record. Adding it is one more count-asserted in-place
 -- patch, anchored on the violation projection, in the same shape as 2a
--- and 2b. NOT DONE: it is waiting on Jose's go.
+-- and 2b. 🔴 DONE 2026-12-21: see block 2c in PART 2 below.
 --
 -- ── 🔴 WHY THIS FILE REWRITES BODIES IN PLACE INSTEAD OF RE-ISSUING ─
 -- The obvious shape is CREATE OR REPLACE with the whole body pasted
@@ -242,6 +242,53 @@ BEGIN
   v_new := regexp_replace(
     v_new, '\mremoved_at\s+IS\s+NULL',
     'removed_at IS NULL' || E'\n     AND hidden_at IS NULL', '');
+
+  -- ── 2c. observed_at in the explicit violation projection ──────────
+  -- 🔴 ADDED 2026-12-21, after measuring production. The header of this
+  -- file used to say this function needed no change for observed_at
+  -- because it builds its payload with to_jsonb(v.*). It does not: a
+  -- canary with a non-null observed_at, fetched anonymously through this
+  -- RPC, came back with 20 keys and observed_at was not one of them, and
+  -- /ticket/view rendered the recorded time alone. Without this block,
+  -- applying the file left the motorist-facing citation -- a Chapter
+  -- 2308 record -- without the observed time, which is the exact
+  -- ambiguity observedRecordedFull exists to prevent.
+  --
+  -- Anchored on the 'plate' projection rather than 'created_at',
+  -- because 2a has already inserted an 'added_at', created_at pair into
+  -- v_new and a created_at anchor would then be ambiguous. The capture
+  -- group carries whatever qualifier the live body uses (this body
+  -- qualifies nothing, but the patch does not depend on that), and the
+  -- count check refuses rather than guessing if the shape is not what
+  -- this file expects.
+  IF position('observed_at' IN v_new) > 0 THEN
+    RAISE EXCEPTION 'PART2 FAIL — NOTHING CHANGED: the live body already mentions observed_at. This file has been applied before, or someone else added it; re-applying would double the projection.';
+  END IF;
+  SELECT count(*) INTO v_hits FROM regexp_matches(
+    v_new, '''plate''\s*,\s*((?:[A-Za-z_][A-Za-z0-9_]*\.)?)plate\s*,', 'g');
+  IF v_hits <> 1 THEN
+    RAISE EXCEPTION 'PART2 FAIL — NOTHING CHANGED: expected exactly ONE ''plate'' projection line to anchor observed_at on, found %. Capture the live body (see header) rather than forcing the patch.', v_hits;
+  END IF;
+  v_new := regexp_replace(
+    v_new,
+    '''plate''\s*,\s*((?:[A-Za-z_][A-Za-z0-9_]*\.)?)plate\s*,',
+    '''plate'', \1plate,' || chr(10) || '      ''observed_at'', \1observed_at,',
+    '');
+  -- 🔴 chr(10), NOT E'\n'. A backreference inside an E'' string is read
+  -- as an OCTAL ESCAPE: E'\1' is character U+0001, not \1, so the
+  -- replacement carried an invisible control character into the function
+  -- body and the EXECUTE died with `syntax error at or near ""` -- an
+  -- error naming nothing, because the offending character does not
+  -- print. Caught on a throwaway Postgres before this file went near
+  -- production. 2a / 2b / 1c use E'\n' safely because none of them has a
+  -- backreference in the replacement.
+
+  -- 🔴 NOT observed_at_corrected_at. get_pm_ticket_summary carries it
+  -- (PART 1, 1c) because /ticket/pm renders a "(corrected)" marker. The
+  -- public page renders no such marker, so sending the field would
+  -- change nothing. Whether a motorist's copy should say that the
+  -- observed time was corrected is a product decision, not a safe
+  -- default: filed for Jose, one more key plus a page change.
 
   EXECUTE v_new;
 

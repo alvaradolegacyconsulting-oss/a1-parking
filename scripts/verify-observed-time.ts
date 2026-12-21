@@ -33,6 +33,7 @@
 // Usage: npx tsx --env-file=.env.local scripts/verify-observed-time.ts
 
 import { createClient } from '@supabase/supabase-js'
+import { readFileSync } from 'node:fs'
 import { sessionAs } from './lib/smoke-auth'
 
 const db = createClient(
@@ -111,6 +112,48 @@ for (const sig of ['SIGINT', 'SIGTERM'] as const) {
 }
 
 async function main() {
+  // ── SOURCE — every refusal the RPCs can return has user-facing copy ──
+  // 🔴 Needs no database, so it runs before the preflight can exit. On
+  // 2026-12-21 six reachable keys had no entry in OBSERVED_ERROR_COPY
+  // (already_set, stamp_window_closed, driver_record_not_found,
+  // issuing_driver_unknown, not_the_issuing_driver, no_change) and every
+  // one of them printed the generic fallback. A driver hit
+  // issuing_driver_unknown in production and was told only that the
+  // observed time could not be saved -- true of all six, useful for
+  // none. A key with no copy is a dead end, so the COUNT is asserted
+  // rather than a sample: one unmapped key is one message nobody can act
+  // on.
+  console.log('── source: refusal copy coverage ───────────────────────────')
+  {
+    const sqlFiles = [
+      'docs/backlog/wip-20261220_violations_observed_at.sql',
+      'docs/backlog/wip-20261220_violation_observed_at_correction.sql',
+    ]
+    let sql = ''
+    for (const f of sqlFiles) {
+      try { sql += readFileSync(f, 'utf8') } catch {
+        bail(`cannot read ${f}, so refusal-copy coverage is UNMEASURED — not clean`)
+      }
+    }
+    const keys = new Set(
+      [...sql.matchAll(/jsonb_build_object\(\s*'error'\s*,\s*'([a-z_]+)'/g)].map(m => m[1])
+    )
+    if (keys.size === 0) {
+      bail('found ZERO error keys in the migration sources. The pattern no longer matches, so this gate measured nothing.')
+    }
+    let copySrc: string
+    try { copySrc = readFileSync('app/lib/observed-time.ts', 'utf8') } catch {
+      bail('cannot read app/lib/observed-time.ts — refusal-copy coverage is UNMEASURED')
+    }
+    const after = copySrc.split('OBSERVED_ERROR_COPY')[1] ?? ''
+    if (!after) bail('OBSERVED_ERROR_COPY not found in app/lib/observed-time.ts')
+    const mapped = new Set([...after.matchAll(/^ {2}([a-z_]+):/gm)].map(m => m[1]))
+    const missing = [...keys].filter(k => !mapped.has(k)).sort()
+    chk(`all ${keys.size} RPC refusal keys have user-facing copy`,
+        missing.length === 0,
+        missing.length ? `🔴 no copy for: ${missing.join(', ')} — each prints the generic fallback` : `${mapped.size} mapped`)
+  }
+
   // ── PREFLIGHT ─────────────────────────────────────────────────────
   console.log('── preflight ───────────────────────────────────────────────')
 
