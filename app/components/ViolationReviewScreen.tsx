@@ -35,6 +35,10 @@ export type ReviewViolation = {
   video_id?: number | null
   driver_name: string | null
   created_at: string | null
+  // Jose 2026-12-20. NULL means the driver left the picker at "now", so
+  // the observation and the record are the same instant and the review
+  // screen prints one timestamp instead of the same one twice.
+  observed_at?: string | null
   // B78 Path A — driver-entered at-scene vehicle fields. Optional for
   // backward-compatibility with legacy callers; populated by every
   // setReviewViolation construction site in driver + CA portals so the
@@ -191,9 +195,15 @@ export default function ViolationReviewScreen({
           <p style={fieldVal}>{violation.driver_name || '—'}</p>
         </div>
         <div>
-          <p style={fieldLabel}>Timestamp</p>
+          <p style={fieldLabel}>Recorded</p>
           <p style={fieldVal}>{formatTimestamp(violation.created_at)}</p>
         </div>
+        {violation.observed_at && (
+          <div>
+            <p style={fieldLabel}>Observed</p>
+            <p style={{ ...fieldVal, color: '#fbbf24' }}>{formatTimestamp(violation.observed_at)}</p>
+          </div>
+        )}
       </div>
 
       <div style={{ display: 'flex', gap: '8px', marginTop: '14px' }}>

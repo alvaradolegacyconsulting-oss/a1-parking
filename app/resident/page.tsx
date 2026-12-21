@@ -20,7 +20,7 @@ import { displayTowReason } from '../lib/tow-reasons'
 import { getPlateLimitStatus, parseLimitTriggerError, PlateLimitStatus } from '../lib/visitor-pass-limit'
 import { eligibleAgainAt } from '../lib/visitor-pass-cap'
 import { guestAuthDisplayStatus } from '../lib/guest-auth'
-import { formatTimestamp, formatDate } from '../lib/format-time'
+import { formatTimestamp, formatDate, formatDateTimeShort, hasDistinctObservedTime } from '../lib/format-time'
 import HouseRulesRenderer from '../components/HouseRulesRenderer'
 // B66.5 commit 4.3: account-state gate (past_due banner + suspended/cancelled redirects).
 import { evaluatePortalGate } from '../lib/portal-account-gate'
@@ -1904,6 +1904,9 @@ export default function ResidentPortal() {
                       <p style={{ color:'#aaa', fontSize:'11px', margin:'3px 0 0' }}>{displayTowReason(v.violation_type)}</p>
                     </div>
                     <div style={{ textAlign:'right' }}>
+                      {hasDistinctObservedTime(v.observed_at, v.created_at) && (
+                        <p style={{ color:'#fbbf24', fontSize:'10px', margin:'0 0 2px' }}>Observed {formatDateTimeShort(v.observed_at)}</p>
+                      )}
                       <p style={{ color:'#555', fontSize:'11px', margin:'0' }}>{formatDate(v.created_at)}</p>
                       {v.tow_ticket_generated && (
                         <span style={{ display:'inline-block', marginTop:'4px', background:'#1a1500', border:'1px solid #C9A227', color:'#C9A227', fontSize:'9px', fontWeight:'bold', padding:'2px 6px', borderRadius:'4px', letterSpacing:'0.05em' }}>🎫 TOW TICKET ISSUED</span>

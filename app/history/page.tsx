@@ -4,6 +4,7 @@ import { supabase } from '../supabase'
 import { getCompanyContext, hasFeature } from '../lib/tier'
 import { FEATURE_FLAGS } from '../lib/feature-flags'
 import { displayTowReason } from '../lib/tow-reasons'
+import { formatDateTimeShort, hasDistinctObservedTime } from '../lib/format-time'
 
 export default function History() {
   const [violations, setViolations] = useState<any[]>([])
@@ -81,17 +82,31 @@ export default function History() {
     // B78: vehicle_year added between State and Color so the CSV stays in
     // sync with the rendered tow ticket (Year is its own slot above the
     // Make/Model/Color line after the Design X collapse).
-    const headers = ['Date','Time','Plate','State','Year','Color','Make','Model','Violation Type','Location','Property','Storage Facility','Storage Address','Storage Phone','Tow Fee','Driver Name','Driver License','Notes']
+    // 🔴 'Observed Date' / 'Observed Time' are APPENDED, not inserted.
+    // This file feeds Towbook, which is a third party: a column added in
+    // the middle shifts every position after it, and a positional import
+    // mapping would silently start reading Location as Property. Trailing
+    // columns are the least disruptive shape an importer can meet, and an
+    // importer that maps by header is unaffected either way.
+    //
+    // Both cells are EMPTY for a violation with no observed time, rather
+    // than repeating the recorded time: a spreadsheet that says 'observed'
+    // where nothing was observed is the same lie as the /ticket/pm label.
+    const headers = ['Date','Time','Plate','State','Year','Color','Make','Model','Violation Type','Location','Property','Storage Facility','Storage Address','Storage Phone','Tow Fee','Driver Name','Driver License','Notes','Observed Date','Observed Time']
     const rows = towRecords.map(v => {
       const d = new Date(v.created_at)
       // TODO: custom format — CSV export cells must match spreadsheet spec (MM/DD/YYYY + 2-digit time); needs formatDate/formatTime variants
       const date = d.toLocaleDateString('en-US', { month:'2-digit', day:'2-digit', year:'numeric' })
       const time = d.toLocaleTimeString('en-US', { hour:'2-digit', minute:'2-digit', hour12: true })
+      const o = v.observed_at ? new Date(v.observed_at) : null
+      const obsDate = o && !isNaN(o.getTime()) ? o.toLocaleDateString('en-US', { month:'2-digit', day:'2-digit', year:'numeric' }) : ''
+      const obsTime = o && !isNaN(o.getTime()) ? o.toLocaleTimeString('en-US', { hour:'2-digit', minute:'2-digit', hour12: true }) : ''
       return [
         date, time, v.plate, v.state || '', v.vehicle_year || '', v.vehicle_color || '', v.vehicle_make || '', v.vehicle_model || '',
         displayTowReason(v.violation_type), v.location || '', v.property || '',
         v.tow_storage_name || '', v.tow_storage_address || '', v.tow_storage_phone || '',
         v.tow_fee || '', v.driver_name || '', v.driver_license || '', v.notes || '',
+        obsDate, obsTime,
       ].map(escapeCsv).join(',')
     })
     const csv = [headers.map(escapeCsv).join(','), ...rows].join('\n')
@@ -202,6 +217,11 @@ export default function History() {
             <div style={{ display:'flex', justifyContent:'space-between', alignItems:'flex-start', marginBottom:'10px' }}>
               <p style={{ color:'#f44336', fontFamily:'Courier New', fontSize:'20px', fontWeight:'bold', margin:'0' }}>{v.plate}</p>
               <div style={{ textAlign:'right' }}>
+                {/* Observed vs recorded (Jose 2026-12-20). Recorded keeps
+                    its place; observed is added above it when they differ. */}
+                {hasDistinctObservedTime(v.observed_at, v.created_at) && (
+                  <p style={{ color:'#fbbf24', fontSize:'10px', margin:'0 0 2px' }}>Observed {formatDateTimeShort(v.observed_at)}</p>
+                )}
                 <p style={{ color:'#555', fontSize:'11px', margin:'0' }}>{formatDate(v.created_at)}</p>
                 {v.tow_ticket_generated && (
                   <span style={{ display:'inline-block', marginTop:'4px', background:'#1a1500', border:'1px solid #C9A227', color:'#C9A227', fontSize:'9px', fontWeight:'bold', padding:'2px 6px', borderRadius:'4px', letterSpacing:'0.05em' }}>🎫 TOW TICKET ISSUED</span>

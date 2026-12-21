@@ -7,7 +7,8 @@ import SupportContact from '../components/SupportContact'
 import { normalizePlate } from '../lib/plate'
 import { escapeIlikeValue } from '../lib/supabase-query-escape'
 import { formatTicketNumber } from '../lib/format-ticket-number'
-import { formatTimestamp, formatDate, formatTime } from '../lib/format-time'
+import { formatTimestamp, formatDate, formatTime, formatDateTimeShort, hasDistinctObservedTime, observedRecordedFull } from '../lib/format-time'
+import { observedWindow, toLocalInputValue, fromLocalInputValue, checkObservedWindow, observedErrorCopy, OBSERVED_LOOKBACK_HOURS } from '../lib/observed-time'
 import { TOW_REASONS, RESTRICTED_ON_OVERRIDE, displayTowReason, OTHER_NOTE_MIN_LENGTH, type TowReasonCode } from '../lib/tow-reasons'
 import { uploadVideoResumable } from '../lib/video-upload'
 import { useResolvedLogo, getCachedLogoUrl, getPlatformLogoUrl } from '../lib/logo'
@@ -376,6 +377,23 @@ export default function DriverPortal() {
   // Resume banner — unconfirmed violations by this driver within 24h
   const [unconfirmedDrafts, setUnconfirmedDrafts] = useState<ReviewViolation[]>([])
   const [violation, setViolation] = useState({ type: '', location: '', notes: '', property: '', vehicle_color: '', vehicle_make: '', vehicle_model: '', vehicle_year: '' })
+  // Observed time (Jose 2026-12-20). Kept OUTSIDE the `violation` object
+  // on purpose: that object is spelled out verbatim at two reset sites,
+  // and a key added to it there is a key the next reset forgets. This
+  // one is reset by the effect below, which fires on every open.
+  //
+  // Holds a <input type="datetime-local"> value in the BROWSER's local
+  // zone, not an ISO instant. See app/lib/observed-time.ts.
+  const [observedLocal, setObservedLocal] = useState('')
+
+  // Default to now every time the violation form opens. There are four
+  // open sites (plate lookup, tag lookup, two override paths) and one
+  // effect covers all of them, including a second violation written in
+  // the same session — which a per-site assignment would have missed on
+  // whichever site someone added next.
+  useEffect(() => {
+    if (showViolation) setObservedLocal(toLocalInputValue(new Date()))
+  }, [showViolation])
   // B71: when the user clicks Issue Violation against an AUTHORIZED plate,
   // a modal collects a structured reason before the form opens. The chosen
   // reason + note are then locked in for the submission (persisted to
@@ -572,7 +590,7 @@ export default function DriverPortal() {
       // B78 Path A: SELECT widened with vehicle_* so drafts-resume-then-confirm
       // path carries the at-scene fields into ReviewViolation → ticketTarget.
       const { data } = await supabase.from('violations')
-        .select('id, plate, violation_type, property, location, notes, driver_name, created_at, vehicle_color, vehicle_make, vehicle_model, vehicle_year, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
+        .select('id, plate, violation_type, property, location, notes, driver_name, created_at, observed_at, vehicle_color, vehicle_make, vehicle_model, vehicle_year, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
         .eq('is_confirmed', false)
         .eq('driver_name', d.name)
         .gte('created_at', since)
@@ -1646,6 +1664,53 @@ export default function DriverPortal() {
         insertedVideoId = videoData.id
       }
     }
+    // ── Observed time (Jose 2026-12-20) ──────────────────────────────
+    // The column DEFAULTS to now(), so the ordinary case — observed and
+    // written in the same breath — needs no call at all. Only a driver
+    // who moved the picker costs a round trip.
+    //
+    // 🔴 A failure here NEVER blocks the violation. The row exists; its
+    // observed_at is the moment it was written, which is honest and is
+    // what every display falls back to. "A physical tow happens
+    // regardless of software; blocking violation creation to protect
+    // evidence quality gets the priority backwards."
+    let stampedObservedAt: string | null = null
+    const observedPicked = fromLocalInputValue(observedLocal)
+    if (newV && observedPicked) {
+      const now = new Date()
+      const movedOffNow = Math.abs(observedPicked.getTime() - now.getTime()) >= 60_000
+      const windowProblem = checkObservedWindow(observedPicked, now, now)
+      if (windowProblem) {
+        // The picker's own min/max should make this unreachable; it is
+        // here because a device clock can drift between render and
+        // submit, and because an unreachable branch that reports
+        // nothing is how a silent wrong value gets stored.
+        console.error('[submitViolation] observed time out of window at submit; left at recorded time', {
+          observed: observedPicked.toISOString(), problem: windowProblem,
+        })
+        alert(observedErrorCopy(windowProblem))
+      } else if (movedOffNow) {
+        const obsIso = observedPicked.toISOString()
+        const obsRes = await supabase.rpc('set_violation_observed_at', {
+          p_violation_id: newV.id,
+          p_observed_at: obsIso,
+        })
+        const obsErrKey =
+          (obsRes.data as { error?: string } | null)?.error ??
+          (obsRes.error ? 'rpc_failed' : null)
+        if (obsErrKey) {
+          console.error('[submitViolation] set_violation_observed_at refused; violation kept, observed time left at recorded time', {
+            violation_id: newV.id, intended_observed_at: obsIso,
+            data_error: (obsRes.data as { error?: string } | null)?.error ?? null,
+            rpc_error: obsRes.error ?? null,
+          })
+          alert(observedErrorCopy((obsRes.data as { error?: string } | null)?.error))
+        } else {
+          stampedObservedAt = obsIso
+        }
+      }
+    }
+
     await logAudit({ action: 'ADD_VIOLATION', table_name: 'violations', record_id: newV?.id, new_values: { plate: normalizedPlate, property: violation.property, violation_type: violation.type, driver_name: driver?.name } })
     setSubmitting(false)
     setReviewViolation({
@@ -1661,6 +1726,10 @@ export default function DriverPortal() {
       video_id: insertedVideoId,
       driver_name: newV.driver_name,
       created_at: newV.created_at,
+      // null when the driver left the picker at now: the stored value is
+      // then the moment the row was written, and every display collapses
+      // the pair rather than printing one timestamp twice.
+      observed_at: stampedObservedAt,
       // B78 Path A — carry at-scene vehicle fields through ReviewViolation
       // so the post-confirm setTicketTarget(reviewViolation) path renders
       // them in the tow ticket. newV is the INSERT result so it already
@@ -1683,7 +1752,7 @@ export default function DriverPortal() {
     // B78 Path A: SELECT widened with vehicle_color/make/model/year so the
     // refreshed ReviewViolation carries the at-scene fields downstream.
     const { data, error } = await supabase.from('violations')
-      .select('id, plate, violation_type, property, location, notes, video_url, driver_name, created_at, vehicle_color, vehicle_make, vehicle_model, vehicle_year, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
+      .select('id, plate, violation_type, property, location, notes, video_url, driver_name, created_at, observed_at, vehicle_color, vehicle_make, vehicle_model, vehicle_year, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
       .eq('id', reviewViolation.id)
       .single()
     if (error || !data) { console.error('[refetchReviewViolation] failed:', error?.message); return }
@@ -1755,7 +1824,7 @@ export default function DriverPortal() {
     if (!driver?.name) { setUnconfirmedDrafts([]); return }
     const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
     const { data } = await supabase.from('violations')
-      .select('id, plate, violation_type, property, location, notes, driver_name, created_at, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
+      .select('id, plate, violation_type, property, location, notes, driver_name, created_at, observed_at, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
       .eq('is_confirmed', false)
       .eq('driver_name', driver.name)
       .gte('created_at', since)
@@ -1990,6 +2059,7 @@ export default function DriverPortal() {
     const mailBody = encodeURIComponent([
       `TOW TICKET — ${driver?.company || 'A1 Wrecker, LLC'}`,
       `Date/Time: ${formatTimestamp(v.created_at)}`,
+      `${observedRecordedFull(v.observed_at, v.created_at)}`,
       `Ticket #: ${formatTicketNumber(v.id)}`,
       ``,
       `VEHICLE`,
@@ -2062,6 +2132,7 @@ export default function DriverPortal() {
         <div style="margin-left:auto;text-align:right">
           <div style="font-size:10px;color:#888">Date / Time</div>
           <div style="font-weight:bold">${formatTimestamp(v.created_at)}</div>
+          <div style="font-size:11px;color:#444">${observedRecordedFull(v.observed_at, v.created_at)}</div>
           <div style="font-size:10px;color:#888;margin-top:4px">Ticket #</div>
           <div style="font-weight:bold">${formatTicketNumber(v.id)}</div>
         </div>
@@ -3242,6 +3313,28 @@ export default function DriverPortal() {
                   <label style={lbl}>Space / Location</label>
                   <input value={violation.location} onChange={e => setViolation({ ...violation, location: e.target.value })} placeholder="e.g. Space A-14, North lot" style={inp} />
 
+                  {/* Observed time — Jose ruling 2026-12-20. The picker's
+                      own max is "now", so a future minute is not offered
+                      rather than being refused after the fact. The server
+                      re-checks both ends regardless. */}
+                  <label style={lbl}>When did you observe this?</label>
+                  {(() => {
+                    const win = observedWindow()
+                    return (
+                      <input
+                        type="datetime-local"
+                        value={observedLocal}
+                        min={win.min}
+                        max={win.max}
+                        onChange={e => setObservedLocal(e.target.value)}
+                        style={inp}
+                      />
+                    )
+                  })()}
+                  <p style={{ color:'#555', fontSize:'11px', margin:'4px 0 0' }}>
+                    Defaults to now. You can set it back up to {OBSERVED_LOOKBACK_HOURS} hours if you are writing this up later.
+                  </p>
+
                   <label style={lbl}>VIN (optional)</label>
                   <input value={vin} onChange={e => setVin(e.target.value)} placeholder="17-character VIN" style={inp} />
 
@@ -3618,8 +3711,21 @@ export default function DriverPortal() {
                     <p style={{ color: '#aaa', fontSize: '11px', margin: '3px 0 0' }}>{displayTowReason(v.violation_type)}</p>
                   </div>
                   <div style={{ textAlign: 'right' }}>
+                    {/* Observed vs recorded (Jose 2026-12-20). The card
+                        keeps showing the RECORDED time in the position it
+                        always occupied — the observed line is added above
+                        it, and only when the two differ. Never the other
+                        way round: the recorded time is never hidden. */}
+                    {hasDistinctObservedTime(v.observed_at as string | null, v.created_at) && (
+                      <p style={{ color: '#fbbf24', fontSize: '10px', margin: '0 0 2px' }}>
+                        Observed {formatDateTimeShort(v.observed_at as string)}
+                      </p>
+                    )}
                     <p style={{ color: '#555', fontSize: '11px', margin: '0' }}>{formatDate(v.created_at)}</p>
                     <p style={{ color: '#444', fontSize: '10px', margin: '2px 0 0' }}>{formatTime(v.created_at)}</p>
+                    {hasDistinctObservedTime(v.observed_at as string | null, v.created_at) && (
+                      <p style={{ color: '#555', fontSize: '9px', margin: '1px 0 0' }}>recorded</p>
+                    )}
                   </div>
                 </div>
 

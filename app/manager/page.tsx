@@ -45,7 +45,7 @@ import { PLATE_STATUS_META, type PlateStatus } from '../lib/plate-status'
 import { escapeIlikeValue } from '../lib/supabase-query-escape'
 import { classifyResidentsRead } from '../lib/residents-read-state'
 import { pageAll } from '../lib/paged-read'
-import { formatTimestamp, formatDate, formatTime } from '../lib/format-time'
+import { formatTimestamp, formatDate, formatTime, formatDateTimeShort, hasDistinctObservedTime, observedRecordedFull } from '../lib/format-time'
 import { buildBulkApproveSummary } from '../lib/bulk-approve-summary'
 import {
   callSyncOnAdd,
@@ -4375,7 +4375,12 @@ export default function ManagerPortal() {
                 <div key={i} style={{ display:'flex', justifyContent:'space-between', padding:'8px 0', borderBottom:'1px solid #1e2535' }}>
                   <span style={{ color:'#f44336', fontFamily:'Courier New', fontSize:'13px', fontWeight:'bold' }}>{v.plate}</span>
                   <span style={{ color:'#aaa', fontSize:'12px' }}>{displayTowReason(v.violation_type)}</span>
-                  <span style={{ color:'#555', fontSize:'11px' }}>{formatDate(v.created_at)}</span>
+                  <span style={{ color:'#555', fontSize:'11px', textAlign:'right' }} title={observedRecordedFull(v.observed_at, v.created_at)}>
+                    {formatDate(v.created_at)}
+                    {hasDistinctObservedTime(v.observed_at, v.created_at) && (
+                      <span style={{ color:'#fbbf24', fontSize:'9px', display:'block' }}>obs. {formatDateTimeShort(v.observed_at)}</span>
+                    )}
+                  </span>
                 </div>
               ))}
             </div>

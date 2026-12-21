@@ -1,6 +1,6 @@
 import { createClient } from '@supabase/supabase-js'
 import { displayTowReason } from '../../../lib/tow-reasons'
-import { formatTimestamp } from '../../../lib/format-time'
+import { formatTimestamp, observedRecordedFull } from '../../../lib/format-time'
 import { formatTicketNumber } from '../../../lib/format-ticket-number'
 
 // Public read-only tow-ticket view (capability URL).
@@ -53,6 +53,11 @@ interface ViolationRow {
   // when the violation was written.
   tow_ticket_generated_at: string | null
   created_at: string
+  // Jose 2026-12-20. get_violation_by_view_token builds its payload with
+  // to_jsonb(v.*), so this arrives automatically the moment the column
+  // exists — no RPC change needed on this path. NULL for every violation
+  // written before that date.
+  observed_at: string | null
   // B120 — server-side resolved licensing values folded into the
   // violation payload by get_violation_by_view_token. Both null if
   // the source row doesn't exist or the field is unset on it.
@@ -173,6 +178,14 @@ function TicketView({ violation: v, photos }: { violation: ViolationRow; photos:
           <div style={{ marginLeft: 'auto', textAlign: 'right' }}>
             <div style={{ fontSize: 10, color: '#888' }}>Date / Time</div>
             <div style={{ fontWeight: 'bold' }}>{createdAt}</div>
+            {/* Always BOTH halves when an observation exists, never the
+                collapsed form. This is the document the vehicle's owner
+                is holding: on a Chapter 2308 record the absence of an
+                "Observed" label must not be ambiguous between "not
+                captured" and "same as recorded". */}
+            <div style={{ fontSize: 10, color: '#888', marginTop: 4 }}>
+              {observedRecordedFull(v.observed_at, v.created_at)}
+            </div>
             <div style={{ fontSize: 10, color: '#888', marginTop: 4 }}>Ticket #</div>
             <div style={{ fontWeight: 'bold' }}>{ticketNum}</div>
           </div>

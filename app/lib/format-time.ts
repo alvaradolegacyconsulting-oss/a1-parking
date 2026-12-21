@@ -108,6 +108,114 @@ export function formatDateLong(value: string | Date | null | undefined): string 
 }
 
 /**
+ * Short date + time, no zone label.
+ *
+ * Renders: "Dec 20, 2:14 PM"
+ *
+ * The shape the observed/recorded pair is written in. No zone
+ * abbreviation: the pair always appears as two halves of ONE line, and
+ * repeating "CST" twice in it reads as noise. Where the zone matters on
+ * its own — a single authoritative timestamp on a legal record — use
+ * formatTimestamp, which still carries it.
+ */
+export function formatDateTimeShort(value: string | Date | null | undefined): string {
+  if (!value) return '—'
+  const d = new Date(value)
+  if (isNaN(d.getTime())) return '—'
+  return d.toLocaleString('en-US', {
+    timeZone: PROPERTY_TIME_ZONE,
+    month:  'short',
+    day:    'numeric',
+    hour:   'numeric',
+    minute: '2-digit',
+  })
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// Observed vs recorded
+// ══════════════════════════════════════════════════════════════════════
+//
+// Jose ruling 2026-12-20. A violation now carries two times: when the
+// driver SAW it (observed_at) and when the row was WRITTEN (created_at).
+// The rule is one sentence — the recorded time is never hidden.
+//
+// Both helpers honour that. They differ only in what they do when the
+// two times are the same instant, which is the ordinary case because
+// observed_at defaults to now():
+//
+//   • observedRecordedFull    — always prints both halves when
+//     observed_at is present. For the legal surfaces: the printed tow
+//     ticket, /ticket/pm, /ticket/view. On a Chapter 2308 record the
+//     ABSENCE of an "Observed" label must not be ambiguous between
+//     "not captured" and "same as recorded", so those pages say which.
+//
+//   • observedRecordedCompact — collapses to the recorded half alone
+//     when the two agree, for the in-app list cards where a doubled
+//     identical timestamp is clutter rather than evidence.
+//
+// 🔴 A NULL observed_at renders as the recorded time ALONE, never as a
+// guess. Every violation written before 2026-12-20 has NULL here, and
+// printing the recorded time under an "Observed" label would assert an
+// observation that was never captured — which is exactly what
+// /ticket/pm did before this change.
+
+/** Two timestamps are "the same instant" within this many ms. */
+const SAME_INSTANT_MS = 60_000
+
+function sameInstant(a: string | Date, b: string | Date): boolean {
+  const da = new Date(a).getTime()
+  const db = new Date(b).getTime()
+  if (isNaN(da) || isNaN(db)) return false
+  return Math.abs(da - db) < SAME_INSTANT_MS
+}
+
+/**
+ * Renders: "Observed Dec 20, 2:14 PM · Recorded Dec 20, 2:31 PM"
+ *          "Recorded Dec 20, 2:31 PM"            (observed_at NULL)
+ *
+ * Always prints both halves when observed_at is present, even when the
+ * two agree. For legal / motorist-facing records.
+ */
+export function observedRecordedFull(
+  observedAt: string | Date | null | undefined,
+  recordedAt: string | Date | null | undefined,
+): string {
+  const recorded = `Recorded ${formatDateTimeShort(recordedAt)}`
+  if (!observedAt) return recorded
+  return `Observed ${formatDateTimeShort(observedAt)} · ${recorded}`
+}
+
+/**
+ * Renders: "Observed Dec 20, 2:14 PM · Recorded Dec 20, 2:31 PM"
+ *          "Recorded Dec 20, 2:31 PM"   (observed_at NULL, or equal)
+ *
+ * For compact list rows. Collapses when the driver observed and
+ * recorded in the same breath, which is what the default produces.
+ */
+export function observedRecordedCompact(
+  observedAt: string | Date | null | undefined,
+  recordedAt: string | Date | null | undefined,
+): string {
+  const recorded = `Recorded ${formatDateTimeShort(recordedAt)}`
+  if (!observedAt || !recordedAt) return recorded
+  if (sameInstant(observedAt, recordedAt)) return recorded
+  return `Observed ${formatDateTimeShort(observedAt)} · ${recorded}`
+}
+
+/**
+ * True when there is an observation time worth showing separately —
+ * i.e. the driver moved it off "now". Drives the "Corrected" marker's
+ * neighbours and the compact collapse, so the three stay in step.
+ */
+export function hasDistinctObservedTime(
+  observedAt: string | Date | null | undefined,
+  recordedAt: string | Date | null | undefined,
+): boolean {
+  if (!observedAt || !recordedAt) return false
+  return !sameInstant(observedAt, recordedAt)
+}
+
+/**
  * Time-only (HH:MM AM/PM).
  *
  * Renders: "7:11 PM"

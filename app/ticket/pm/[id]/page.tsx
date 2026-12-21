@@ -1,7 +1,7 @@
 import { createSupabaseServerClient } from '../../../lib/server-auth'
 import { redirect } from 'next/navigation'
 import { displayTowReason } from '../../../lib/tow-reasons'
-import { formatTimestamp } from '../../../lib/format-time'
+import { formatTimestamp, formatDateTimeShort } from '../../../lib/format-time'
 import { formatTicketNumber } from '../../../lib/format-ticket-number'
 
 // Property-manager authenticated tow-ticket view (price-stripped, storage kept).
@@ -53,6 +53,17 @@ interface PmViolation {
   driver_name: string | null
   driver_license: string | null
   created_at: string
+  // Jose 2026-12-20. NULL on every violation written before that date —
+  // and this page is the reason the column exists: the "Observed" field
+  // below was reading created_at, so it has been asserting an
+  // observation time that was never captured.
+  //
+  // 🔴 Arrives only once get_pm_ticket_summary projects it. That RPC
+  // enumerates every field explicitly and deliberately does NOT use
+  // to_jsonb, so a new column is invisible here until the projection is
+  // widened (wip-20261220_ticket_rpcs_observed_and_photo_provenance.sql).
+  // Optional on purpose so this page is correct either way.
+  observed_at?: string | null
   tow_ticket_generated_at: string | null
   was_authorized_at_time: boolean | null
   decline_reason: string | null
@@ -183,7 +194,16 @@ function PmTicketView({ violation: v, photos }: { violation: PmViolation; photos
           <Field label="Type" value={displayTowReason(v.violation_type)} />
           <Field label="Location / Space" value={v.location || '—'} />
           <Field label="Notes" value={v.notes || 'No additional notes.'} span2 />
-          <Field label="Observed" value={createdAt} />
+          {/* 🔴 WAS label="Observed" reading created_at — the recorded
+              time under an observed label, on the summary a property
+              manager reads. Corrected 2026-12-20: the recorded time is
+              labelled Recorded, and Observed appears only when there is
+              a real observation to show. */}
+          <Field label="Recorded" value={createdAt} />
+          <Field
+            label="Observed"
+            value={v.observed_at ? formatTimestamp(v.observed_at) : 'Not captured'}
+          />
           {v.was_authorized_at_time != null ? (
             <Field label="Authorized at time" value={v.was_authorized_at_time ? 'Yes' : 'No'} />
           ) : null}

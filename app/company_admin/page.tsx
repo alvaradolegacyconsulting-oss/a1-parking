@@ -23,7 +23,7 @@ import { guardEmail } from '../lib/email-guard'
 import { scrollAndFocusEditPanel } from '../lib/scroll-focus-edit'
 import { useResolvedLogo, getCachedLogoUrl, getPlatformLogoUrl } from '../lib/logo'
 import { getCompanyContext, getLimit, isUnderLimit, getUpgradePrompt, hasFeature, getCachedCompanyId, getEffectivePropertyLimit, limitIsUnlimited } from '../lib/tier'
-import { formatTimestamp, formatDate, formatDateLong, formatTime } from '../lib/format-time'
+import { formatTimestamp, formatDate, formatDateLong, formatTime, formatDateTimeShort, hasDistinctObservedTime, observedRecordedFull } from '../lib/format-time'
 import { readCompanyGateRow, unverifiedHref } from '../lib/account-state-read'
 import { propertyCapMessage } from '../lib/property-cap-message'
 
@@ -3936,7 +3936,7 @@ export default function CompanyAdminPortal() {
     if (!reviewViolation) return
     // B78 Path A: SELECT widened + ReviewViolation construction carries vehicle_*.
     const { data, error } = await supabase.from('violations')
-      .select('id, plate, violation_type, property, location, notes, video_url, driver_name, created_at, vehicle_color, vehicle_make, vehicle_model, vehicle_year, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
+      .select('id, plate, violation_type, property, location, notes, video_url, driver_name, created_at, observed_at, vehicle_color, vehicle_make, vehicle_model, vehicle_year, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
       .eq('id', reviewViolation.id)
       .single()
     if (error || !data) { console.error('[refetchReviewViolation] failed:', error?.message); return }
@@ -4045,7 +4045,7 @@ export default function CompanyAdminPortal() {
     const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
     // B78 Path A: SELECT widened + draft array carries vehicle_*.
     const { data } = await supabase.from('violations')
-      .select('id, plate, violation_type, property, location, notes, driver_name, created_at, vehicle_color, vehicle_make, vehicle_model, vehicle_year, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
+      .select('id, plate, violation_type, property, location, notes, driver_name, created_at, observed_at, vehicle_color, vehicle_make, vehicle_model, vehicle_year, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
       .eq('is_confirmed', false)
       .ilike('driver_name', role.email)
       .gte('created_at', since)
@@ -4456,6 +4456,7 @@ export default function CompanyAdminPortal() {
     const mailBody = encodeURIComponent([
       `TOW TICKET — ${role?.company || ''}`,
       `Date/Time: ${formatTimestamp(v.created_at)}`,
+      `${observedRecordedFull(v.observed_at, v.created_at)}`,
       `Ticket #: ${String(v.id).substring(0, 8).toUpperCase()}`,
       ``,`VEHICLE`,`Plate: ${v.plate}`,
       // B78: Family-2 source + graceful omission, matches the HTML template
@@ -4501,6 +4502,7 @@ export default function CompanyAdminPortal() {
         <div style="margin-left:auto;text-align:right">
           <div style="font-size:10px;color:#888">Date / Time</div>
           <div style="font-weight:bold">${formatTimestamp(v.created_at)}</div>
+          <div style="font-size:11px;color:#444">${observedRecordedFull(v.observed_at, v.created_at)}</div>
           <div style="font-size:10px;color:#888;margin-top:4px">Ticket #</div>
           <div style="font-weight:bold">${String(v.id).substring(0, 8).toUpperCase()}</div>
         </div>
@@ -5702,8 +5704,19 @@ export default function CompanyAdminPortal() {
                   </div>
                   <div style={{ textAlign:'right', display:'flex', flexDirection:'column', alignItems:'flex-end', gap:'6px' }}>
                     <div>
+                      {/* Observed vs recorded (Jose 2026-12-20). Recorded
+                          stays where it was; observed is added above it,
+                          and only when the two differ. */}
+                      {hasDistinctObservedTime(v.observed_at as string | null, v.created_at) && (
+                        <p style={{ color:'#fbbf24', fontSize:'10px', margin:'0 0 2px' }}>
+                          Observed {formatDateTimeShort(v.observed_at as string)}
+                        </p>
+                      )}
                       <p style={{ color:'#555', fontSize:'11px', margin:'0' }}>{formatDate(v.created_at)}</p>
                       <p style={{ color:'#444', fontSize:'10px', margin:'2px 0 0' }}>{formatTime(v.created_at)}</p>
+                      {hasDistinctObservedTime(v.observed_at as string | null, v.created_at) && (
+                        <p style={{ color:'#555', fontSize:'9px', margin:'1px 0 0' }}>recorded</p>
+                      )}
                     </div>
                     {/* B219 Layer 2a status control. NOT rendered on voided
                         rows — the VOIDED badge above already overrides
