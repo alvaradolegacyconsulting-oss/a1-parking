@@ -53,11 +53,21 @@ interface ViolationRow {
   // when the violation was written.
   tow_ticket_generated_at: string | null
   created_at: string
-  // Jose 2026-12-20. get_violation_by_view_token builds its payload with
-  // to_jsonb(v.*), so this arrives automatically the moment the column
-  // exists — no RPC change needed on this path. NULL for every violation
-  // written before that date.
-  observed_at: string | null
+  // 🔴 MEASURED AGAINST PRODUCTION 2026-12-21 — NOT automatic. The note
+  // here used to say get_violation_by_view_token builds its payload with
+  // to_jsonb(v.*), so observed_at would arrive the moment the column
+  // existed, and that no RPC change was needed on this path. Both claims
+  // are false: the live body uses an EXPLICIT projection. A canary
+  // ticket with a non-null observed_at, fetched anonymously through this
+  // very RPC, came back with 20 keys and no observed_at among them, and
+  // the page rendered "Recorded ..." alone.
+  //
+  // PART 2 of wip-20261220_ticket_rpcs_observed_and_photo_provenance.sql
+  // is what adds it to the projection. Until that is applied the field
+  // is ABSENT here, not null — which is why it is optional, and why
+  // observedRecordedFull takes undefined. The page degrades to the
+  // recorded time alone, which is honest but is not the observed time.
+  observed_at?: string | null
   // B120 — server-side resolved licensing values folded into the
   // violation payload by get_violation_by_view_token. Both null if
   // the source row doesn't exist or the field is unset on it.
