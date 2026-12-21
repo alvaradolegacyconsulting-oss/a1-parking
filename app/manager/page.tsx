@@ -4011,9 +4011,20 @@ export default function ManagerPortal() {
     }
     if (archiveEligible.length === 0) return
 
+    // 🔴 THE FULL DEACTIVATION STAMP (2026-12-20 ruling) -- see
+    // trimDepartedResidentVehicles for the whole reasoning. Writing
+    // is_active alone left status='active' on an inactive vehicle, and
+    // left no stamp saying which path did it. No backfill of the
+    // existing 68.
     const { data: archived } = await supabase
       .from('vehicles')
-      .update({ is_active: false })
+      .update({
+        is_active: false,
+        status: 'deactivated',
+        deactivation_reason: 'resident_removed',
+        deactivated_by: managerEmail?.toLowerCase() ?? null,
+        deactivated_at: new Date().toISOString(),
+      })
       .in('id', archiveEligible.map(v => v.id))
       .eq('is_active', true)
       .select('id, plate')

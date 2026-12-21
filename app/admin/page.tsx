@@ -681,9 +681,19 @@ export default function AdminPortal() {
               .ilike('property', cascadeProperty)
               .eq('is_active', true)
             if (othersStillActive === 0) {
+              // 🔴 THE FULL DEACTIVATION STAMP (2026-12-20 ruling) --
+              // see trimDepartedResidentVehicles for the reasoning.
+              // is_active alone left status='active' on an inactive
+              // vehicle with no stamp naming the path. No backfill.
               const { data: archived } = await supabase
                 .from('vehicles')
-                .update({ is_active: false })
+                .update({
+                  is_active: false,
+                  status: 'deactivated',
+                  deactivation_reason: 'resident_removed',
+                  deactivated_by: adminEmail?.toLowerCase() ?? null,
+                  deactivated_at: new Date().toISOString(),
+                })
                 .ilike('unit', cascadeUnit)
                 .ilike('property', cascadeProperty)
                 .eq('is_active', true)

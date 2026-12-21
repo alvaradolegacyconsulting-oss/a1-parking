@@ -321,9 +321,40 @@ export async function trimDepartedResidentVehicles(
   // destructive UPDATE).
   // Unit/property: keep ILIKE for case-insensitivity but escape any embedded
   // % or _ in the user-entered values.
+  // 🔴 THE FULL DEACTIVATION STAMP, NOT JUST is_active (2026-12-20
+  // ruling). This wrote `is_active: false` alone, leaving `status` at
+  // whatever it was -- 'active' for an approved resident's vehicle. That
+  // produced 68 rows reading status='active' while being inactive for
+  // enforcement: every surface that displays status said one thing and
+  // enforcement did another, and because no deactivation stamp was
+  // written there was no way to tell which of the three cascade sites
+  // had done it.
+  //
+  // Mirrors deactivate_vehicle's own UPDATE (20260806) so a cascade
+  // deactivation is indistinguishable from an RPC one downstream.
+  // 'resident_removed' is an existing vocabulary value (60 rows today),
+  // not a new one.
+  //
+  // 🔴 NO BACKFILL. The existing 68 stay as they are, by ruling: the
+  // enforcement decision on each was made against what the screen said
+  // at the time.
+  //
+  // The actor comes from the session rather than a new parameter: both
+  // callers are signed-in manager surfaces, and a parameter would have
+  // let a future caller pass nothing and write NULL -- which is the
+  // shape of the defect being fixed.
+  const { data: actor } = await supabase.auth.getUser()
+  const actorEmail = actor?.user?.email?.toLowerCase() ?? null
+
   const { data: matched, error } = await supabase
     .from('vehicles')
-    .update({ is_active: false })
+    .update({
+      is_active: false,
+      status: 'deactivated',
+      deactivation_reason: 'resident_removed',
+      deactivated_by: actorEmail,
+      deactivated_at: new Date().toISOString(),
+    })
     .eq('resident_email', email)
     .ilike('unit', escapeIlikeValue(unit))
     .ilike('property', escapeIlikeValue(property))

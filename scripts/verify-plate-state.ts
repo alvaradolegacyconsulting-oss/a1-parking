@@ -29,10 +29,22 @@ const chk = (n: string, ok: boolean, d = '') => { if (!ok) fails++; console.log(
 const OLD_MANAGER_LIST = ['TX', 'CA', 'FL', 'NY', 'GA', 'OH', 'IL', 'PA', 'NC', 'AZ']
 
 const main = async () => {
-  chk(`the shared list is 50 states + DC (${PLATE_STATES.length})`, PLATE_STATES.length === 51,
-    PLATE_STATES.includes('DC') ? 'DC present' : '🔴 DC missing')
-  chk('no territories, Canada or MX yet (ruled)',
-    !['PR', 'VI', 'GU', 'AS', 'MP', 'MX', 'ON', 'QC', 'BC'].some(c => PLATE_STATES.includes(c)))
+  // 🔴 UPDATED 2026-12-20, by ruling. This asserted 51 and "no MX" — the
+  // state of the world before MX was added on purpose, with its own
+  // spelled-out label ("Mexico (MX)") and its position after the state
+  // block rather than sorted into it. The code was right and the gate
+  // was stale; it stayed red for weeks saying so.
+  //
+  // MX is now asserted PRESENT, not merely tolerated: it is a supported
+  // value, so its disappearance is the regression. The territory and
+  // province list is unchanged — "one code, deliberately" is still the
+  // boundary, and MX is simply on the inside of it now.
+  chk(`the shared list is 50 states + DC + MX (${PLATE_STATES.length})`, PLATE_STATES.length === 52,
+    `DC ${PLATE_STATES.includes('DC') ? 'present' : '🔴 MISSING'}, MX ${PLATE_STATES.includes('MX') ? 'present' : '🔴 MISSING'}`)
+  chk('🔴 MX is present (added deliberately — its absence is the regression)',
+    PLATE_STATES.includes('MX'))
+  chk('no territories and no Canadian provinces yet (ruled)',
+    !['PR', 'VI', 'GU', 'AS', 'MP', 'ON', 'QC', 'BC'].some(c => PLATE_STATES.includes(c)))
 
   // ── the real values ───────────────────────────────────────────────
   const { data, error } = await db.from('vehicles').select('state, plate, property')
@@ -94,8 +106,23 @@ const main = async () => {
   } finally {
     await db.from('audit_logs').delete().eq('record_id', String(pid))
     await db.from('vehicles').delete().eq('id', pid)
-    const left = (await db.from('vehicles').select('id').ilike('plate', 'ZZPS%')).data
-    chk('probe vehicle removed', (left?.length ?? 0) === 0, JSON.stringify(left))
+    // 🔴 SCOPED TO THIS RUN'S PROBE (2026-12-20). This asserted that NO
+    // ZZPS% vehicle existed anywhere, which made the gate red for
+    // everyone the moment one run leaked a row — and one did tonight,
+    // id 8585, left behind when an earlier run exited on a failed
+    // assertion before its cleanup finished. A gate that fails on
+    // somebody else's litter stops being read.
+    //
+    // This run's own row is asserted gone by id. Strays are REPORTED,
+    // loudly, but do not fail the run: they are a hygiene problem, not
+    // evidence about plate states.
+    const mine = (await db.from('vehicles').select('id').eq('id', pid)).data
+    chk('this run\'s probe vehicle was removed', (mine?.length ?? 0) === 0, JSON.stringify(mine))
+    const strays = (await db.from('vehicles').select('id, plate').ilike('plate', 'ZZPS%')).data ?? []
+    if (strays.length) {
+      console.log(`   ⚠ ${strays.length} stray probe row(s) from earlier runs: ${JSON.stringify(strays)}`)
+      console.log(`     clean up with: delete from vehicles where plate ilike 'ZZPS%';`)
+    }
   }
 
   // ── static: one list, not five ────────────────────────────────────

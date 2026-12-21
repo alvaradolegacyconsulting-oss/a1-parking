@@ -2642,9 +2642,25 @@ export default function CompanyAdminPortal() {
               // 2026-07-10 — escape ILIKE wildcards on the destructive
               // vehicles UPDATE. Read count above kept as-is (scope
               // guardrail — this commit is writes only).
+              // 🔴 THE FULL DEACTIVATION STAMP (2026-12-20 ruling). See
+              // trimDepartedResidentVehicles for the reasoning.
+              //
+              // 🔴 THIS IS THE FOURTH SITE. My own add-on 2 report named
+              // three and missed this one -- the CA portal's copy of the
+              // admin portal's unit cascade, identical in shape. The
+              // ruling said "the three cascade sites" because the report
+              // said three. Leaving it would have meant the defect kept
+              // producing rows from the CA portal while the gate went
+              // green on the other three.
               const { data: archived } = await supabase
                 .from('vehicles')
-                .update({ is_active: false })
+                .update({
+                  is_active: false,
+                  status: 'deactivated',
+                  deactivation_reason: 'resident_removed',
+                  deactivated_by: (role?.email || user?.email || '').toLowerCase() || null,
+                  deactivated_at: new Date().toISOString(),
+                })
                 .ilike('unit', escapeIlikeValue(cascadeUnit))
                 .ilike('property', escapeIlikeValue(cascadeProperty))
                 .eq('is_active', true)
