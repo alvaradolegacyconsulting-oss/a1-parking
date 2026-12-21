@@ -35,10 +35,23 @@
 --      fields cannot leak in via a refactor — so a new column is
 --      invisible there until it is named.
 --
--- get_violation_by_view_token needs NO change for (3): it builds its
--- payload with `to_jsonb(v.*)`, so observed_at and
--- observed_at_corrected_at arrive the moment the columns exist. It is
--- in this file only for (1) and (2).
+-- 🔴 THIS PARAGRAPH WAS WRONG, AND IT WAS WRONG ABOUT THE FUNCTION
+-- PART 2 PATCHES THREE SCREENS DOWN. It said get_violation_by_view_token
+-- needs no change for (3) because it builds its payload with
+-- `to_jsonb(v.*)`, so observed_at and observed_at_corrected_at arrive
+-- the moment the columns exist. Measured against production on
+-- 2026-12-21: it does NOT. The live body uses an EXPLICIT projection. A
+-- canary violation with a non-null observed_at, fetched anonymously
+-- through this RPC, returned 20 keys and observed_at was not among
+-- them; /ticket/view rendered the recorded time alone.
+--
+-- PART 2 below patches the PHOTO projection and the hidden_at filter.
+-- It does not add observed_at, so applying this file as it stands
+-- leaves the motorist-facing ticket without the observed time -- the
+-- exact ambiguity observedRecordedFull was written to prevent on a
+-- Chapter 2308 record. Adding it is one more count-asserted in-place
+-- patch, anchored on the violation projection, in the same shape as 2a
+-- and 2b. NOT DONE: it is waiting on Jose's go.
 --
 -- ── 🔴 WHY THIS FILE REWRITES BODIES IN PLACE INSTEAD OF RE-ISSUING ─
 -- The obvious shape is CREATE OR REPLACE with the whole body pasted
