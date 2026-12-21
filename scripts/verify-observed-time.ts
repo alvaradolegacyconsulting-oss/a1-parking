@@ -63,6 +63,31 @@ const made: number[] = []
 
 async function cleanup() {
   if (made.length === 0) return
+
+  // 🔴 AUDIT ROWS FIRST. This gate CORRECTS a canary, which writes a
+  // VIOLATION_OBSERVED_AT_CORRECTED row, and audit_logs has no cascade —
+  // so deleting the violation strands an audit row pointing at an id
+  // that is gone. Correct for an audit log, poison for the step-3 C5
+  // parity gate, which counts them. Three runs on 2026-12-21 left three
+  // orphans after the runner's own ledger was already fixed; this is the
+  // gate that actually performs the correction.
+  const keys = made.map(String)
+  const au = await db.from('audit_logs').delete()
+    .eq('table_name', 'violations').in('record_id', keys).select('id, record_id')
+  if (au.error) {
+    console.error(`\n🔴 CLEANUP: could not remove audit rows: ${au.error.message}`)
+    console.error(`   Delete by hand: DELETE FROM audit_logs WHERE table_name = 'violations' AND record_id IN (${keys.map(k => `'${k}'`).join(',')}) RETURNING id;`)
+  } else {
+    const back = await db.from('audit_logs').select('id')
+      .eq('table_name', 'violations').in('record_id', keys)
+    if (back.error) console.error(`\n🔴 CLEANUP: audit read-back failed: ${back.error.message}`)
+    else if ((back.data ?? []).length) {
+      console.error(`\n🔴 CLEANUP INCOMPLETE: ${(back.data ?? []).length} audit row(s) survived. Delete by hand.`)
+    } else if ((au.data ?? []).length) {
+      console.log(`🧹 cleaned up ${(au.data ?? []).length} canary audit row(s)`)
+    }
+  }
+
   // RETURNING, so a silent RLS/permission refusal cannot look like a
   // successful delete.
   const { data, error } = await db.from('violations').delete().in('id', made).select('id')
