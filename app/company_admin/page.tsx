@@ -28,6 +28,8 @@ import ObservedTimeCorrectionDialog from '../components/ObservedTimeCorrectionDi
 import ViolationPhotoGrid from '../components/ViolationPhotoGrid'
 import PhotoHideDialog from '../components/PhotoHideDialog'
 import AddViolationPhotoButton from '../components/AddViolationPhotoButton'
+import { TowReferenceDialog, TowReferenceBlock } from '../components/TowReferenceDialog'
+import { canSetTowReference, hasTowReference } from '../lib/tow-reference'
 import { VIOLATION_PHOTO_SELECT, VIOLATION_VIDEO_SELECT, type PhotoRow, isPhotoVisible, isPhotoHidden, addedLaterLabel, hiddenLabel, photoErrorCopy } from '../lib/violation-photos'
 import { readCompanyGateRow, unverifiedHref } from '../lib/account-state-read'
 import { propertyCapMessage } from '../lib/property-cap-message'
@@ -283,6 +285,10 @@ export default function CompanyAdminPortal() {
   // Hide / unhide a photo (Jose 2026-12-20). CA-only; the RPCs are the
   // permission boundary.
   const [hidingPhoto, setHidingPhoto] = useState<{ row: PhotoRow; violationId: number } | null>(null)
+
+  // Tow reference (A1, Nov 30). The id only — the dialog resolves the
+  // row from the current list, so a refetch after a save is reflected.
+  const [towRefFor, setTowRefFor] = useState<number | null>(null)
 
   // B71: decline-and-proceed state. Mirrors driver/page.tsx semantics.
   // B214: 'guest' added for guest_authorized plate scans (manager-vetted
@@ -5837,6 +5843,18 @@ export default function CompanyAdminPortal() {
                     onAdded={() => fetchViolations((properties || []).map(p => p.name).filter(Boolean))}
                   />
                 )}
+                {/* ── Towed to, with no tow ticket (A1, Nov 30) ──
+                    The company admin can record or update it on any of
+                    their company's violations, and is the only role
+                    that sees the change history. */}
+                <TowReferenceBlock violation={v} />
+                {v.is_confirmed && canSetTowReference(v).ok && (
+                  <button onClick={() => setTowRefFor(v.id)}
+                    style={{ width:'100%', padding:'7px', background:'#0f1620', color:'#C9A227', border:'1px solid #C9A227', borderRadius:'6px', cursor:'pointer', fontSize:'12px', fontWeight:'bold', fontFamily:'Arial', marginBottom:'10px' }}>
+                    🚚 {hasTowReference(v) ? 'Update where it was towed' : 'Record where it was towed'}
+                  </button>
+                )}
+
                 {v.video_url && (
                   <button onClick={() => window.open(v.video_url, '_blank')}
                     style={{ width:'100%', padding:'7px', background:'#0f1620', color:'#C9A227', border:'1px solid #C9A227', borderRadius:'6px', cursor:'pointer', fontSize:'12px', fontWeight:'bold', fontFamily:'Arial', marginBottom:'10px' }}>
@@ -10217,6 +10235,24 @@ export default function CompanyAdminPortal() {
           fetchViolations((properties || []).map(p => p.name).filter(Boolean))
         }}
       />
+
+      {/* ── Tow reference (A1, Nov 30). CA sets, updates and is the
+             only role that sees the history. ───────────────────── */}
+      {towRefFor !== null && (() => {
+        const row = (violations || []).find(x => x.id === towRefFor)
+        if (!row) return null
+        return (
+          <TowReferenceDialog
+            violation={row}
+            violationId={row.id}
+            observedAt={row.observed_at as string | null}
+            createdAt={row.created_at as string | null}
+            canSeeHistory
+            onClose={() => setTowRefFor(null)}
+            onSaved={() => fetchViolations((properties || []).map(p => p.name).filter(Boolean))}
+          />
+        )
+      })()}
 
       {/* B71: decline-and-proceed interstitial — symmetric to driver portal. */}
       {declineModal && (

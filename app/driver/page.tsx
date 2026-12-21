@@ -15,6 +15,8 @@ import { useResolvedLogo, getCachedLogoUrl, getPlatformLogoUrl } from '../lib/lo
 import ViolationReviewScreen, { ReviewViolation } from '../components/ViolationReviewScreen'
 import ViolationPhotoGrid from '../components/ViolationPhotoGrid'
 import AddViolationPhotoButton from '../components/AddViolationPhotoButton'
+import { TowReferenceDialog, TowReferenceBlock } from '../components/TowReferenceDialog'
+import { canSetTowReference, hasTowReference } from '../lib/tow-reference'
 import { VIOLATION_PHOTO_SELECT, VIOLATION_VIDEO_SELECT, type PhotoRow, isPhotoVisible, addedLaterLabel, driverCanStillAddPhoto, photoErrorCopy } from '../lib/violation-photos'
 import RegenerateTicketModal, { type RegenerateSuccessPayload } from '../components/RegenerateTicketModal'
 import { getCompanyContext, getLimit } from '../lib/tier'
@@ -387,6 +389,10 @@ export default function DriverPortal() {
   // back to 'form' on Edit; back to closed on Confirm.
   const [violationStage, setViolationStage] = useState<'form' | 'review'>('form')
   const [reviewViolation, setReviewViolation] = useState<ReviewViolation | null>(null)
+  // Which violation's tow reference is open. The id, not the row: the
+  // list refetches after a save, and holding the row would pin a stale
+  // copy of it in the dialog.
+  const [towRefFor, setTowRefFor] = useState<number | null>(null)
   const [reviewBusy, setReviewBusy] = useState(false)
   // Resume banner — unconfirmed violations by this driver within 24h
   const [unconfirmedDrafts, setUnconfirmedDrafts] = useState<ReviewViolation[]>([])
@@ -3785,6 +3791,20 @@ export default function DriverPortal() {
                   />
                 )}
 
+                {/* ── Towed to, with no tow ticket (A1, Nov 30) ──
+                    Read-only block first, so it shows even once the
+                    button is gone (voided, or a real ticket has since
+                    superseded it). Any driver at the property can
+                    record and update it; the RPC re-checks the
+                    property scope, the void and the ticket. */}
+                <TowReferenceBlock violation={v} />
+                {v.is_confirmed && canSetTowReference(v).ok && (
+                  <button onClick={() => setTowRefFor(v.id)}
+                    style={{ width: '100%', padding: '7px', background: '#0f1620', color: '#C9A227', border: '1px solid #C9A227', borderRadius: '6px', cursor: 'pointer', fontSize: '12px', fontWeight: 'bold', fontFamily: 'Arial', marginBottom: '10px' }}>
+                    🚚 {hasTowReference(v) ? 'Update where it was towed' : 'Record where it was towed'}
+                  </button>
+                )}
+
                 {v.video_url && (
                   <button onClick={() => window.open(v.video_url, '_blank')}
                     style={{ width: '100%', padding: '7px', background: '#0f1620', color: '#C9A227', border: '1px solid #C9A227', borderRadius: '6px', cursor: 'pointer', fontSize: '12px', fontWeight: 'bold', fontFamily: 'Arial', marginBottom: '10px' }}>
@@ -3975,6 +3995,28 @@ export default function DriverPortal() {
           }}
         />
       )}
+
+      {/* ── the tow-reference dialog ──────────────────────────────
+          Mounted once, outside the card loop, and resolved from the
+          CURRENT list by id. Resolving it from the live list rather
+          than from a captured row is what makes the refetch after a
+          save show the new value instead of the one the dialog
+          opened with. If the row has gone from the filtered list,
+          nothing renders — which is also what should happen. */}
+      {towRefFor !== null && (() => {
+        const row = fvs.find(x => x.id === towRefFor)
+        if (!row) return null
+        return (
+          <TowReferenceDialog
+            violation={row}
+            violationId={row.id}
+            observedAt={row.observed_at as string | null}
+            createdAt={row.created_at as string | null}
+            onClose={() => setTowRefFor(null)}
+            onSaved={() => void fetchViolations(driver?.assigned_properties || [])}
+          />
+        )
+      })()}
     </main>
   )
 }

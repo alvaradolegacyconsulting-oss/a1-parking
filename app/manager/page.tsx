@@ -47,6 +47,7 @@ import { classifyResidentsRead } from '../lib/residents-read-state'
 import { pageAll } from '../lib/paged-read'
 import { formatTimestamp, formatDate, formatTime, formatDateTimeShort, hasDistinctObservedTime, observedRecordedFull } from '../lib/format-time'
 import ViolationPhotoGrid from '../components/ViolationPhotoGrid'
+import { TowReferenceBlock } from '../components/TowReferenceDialog'
 import { VIOLATION_PHOTO_SELECT, VIOLATION_VIDEO_SELECT, type PhotoRow, isPhotoVisible, addedLaterLabel } from '../lib/violation-photos'
 import { buildBulkApproveSummary } from '../lib/bulk-approve-summary'
 import {
@@ -5830,6 +5831,24 @@ export default function ManagerPortal() {
                   {(v.vehicle_color || v.vehicle_make || v.vehicle_model) && (
                     <p style={{ color:'#555', fontSize:'11px', margin:'8px 0 0' }}>🚗 {[v.vehicle_color, v.vehicle_make, v.vehicle_model].filter(Boolean).join(' ')}</p>
                   )}
+                  {/* ── Tow reference (A1, Nov 30) ───────────────────
+                      🔴 THIS IS THE SURFACE THE RULING NAMES. Jose
+                      confirmed managers already see violations with no
+                      tow ticket, and this view is where they see them:
+                      a direct `violations` select with `*` (so the new
+                      columns arrive without a projection change), not
+                      get_pm_ticket_summary — that RPC refuses anything
+                      with tow_ticket_generated = false and so can never
+                      carry a reference.
+
+                      READ-ONLY here. A manager does not record or update
+                      one; the RPC's role set is driver / company_admin /
+                      admin and the verification asserts 'manager' never
+                      appears in its body. The same component the driver
+                      and CA render, so the label and the superseded
+                      wording cannot drift between the three. No fee is
+                      shown because none exists. */}
+                  <TowReferenceBlock violation={v} />
                   <ViolationPhotoGrid photos={v.photos ?? []} meta={v.photo_meta} label="Photos" />
                   {v.video_url && (
                     <button onClick={() => window.open(v.video_url, '_blank')}
