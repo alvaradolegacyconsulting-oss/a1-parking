@@ -162,11 +162,14 @@ async function main() {
   // cannot tell a captured stamp from one that silently failed -- which
   // is the exact state the issuing-driver bug produced that morning.
   //
-  // Scoped to the two surfaces the ruling names. driver / resident /
-  // history still use the compact collapse deliberately; widening this
-  // gate to them would assert a decision Jose has not made.
+  // Scoped to the three surfaces the rulings name. The driver's own list
+  // was added 2026-12-21 on Jose's decision: it is the only place a
+  // driver can check that their own stamp landed, and while the collapse
+  // was in place a silent failure looked identical to a success.
+  // resident / history still use the compact collapse deliberately;
+  // widening this gate to them would assert a decision Jose has not made.
   console.log('── source: operator lists render observed unconditionally ───')
-  for (const f of ['app/manager/page.tsx', 'app/company_admin/page.tsx']) {
+  for (const f of ['app/manager/page.tsx', 'app/company_admin/page.tsx', 'app/driver/page.tsx']) {
     let src: string
     try { src = readFileSync(f, 'utf8') } catch {
       bail(`cannot read ${f}, so the list-card rendering is UNMEASURED — not clean`)
