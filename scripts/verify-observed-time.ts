@@ -129,6 +129,10 @@ async function main() {
 
   const driverSession = await sessionAs(DRIVER)
   const caSession = await sessionAs(CA)
+  // Hoisted here from the correction section: the issuing-driver check
+  // below needs it too, and a second sessionAs for the same address
+  // would be a second login for no reason.
+  const otherSession = await sessionAs(OTHER_DRIVER)
 
   // ── A DRAFT, WRITTEN AS THE DRIVER'S OWN ──────────────────────────
   console.log('\n── 1-3. the driver window ──────────────────────────────────')
@@ -153,10 +157,13 @@ async function main() {
 
   const row0 = await db.from('violations')
     .select('observed_at, created_at').eq('id', vid).single()
-  chk('a new violation defaults observed_at to its recorded time',
-      !!row0.data?.observed_at &&
-      Math.abs(new Date(row0.data.observed_at).getTime() - new Date(row0.data.created_at).getTime()) < 60_000,
-      `observed_at=${row0.data?.observed_at} created_at=${row0.data?.created_at}`)
+  // 🔴 INVERTED on the second pass. The column has NO default: a default
+  // and a one-shot stamp that requires observed_at IS NULL cannot both
+  // be true. A new row starts NULL and the stamp is what fills it, which
+  // is also what makes "not captured" mean "nobody stated a time".
+  chk('a new violation starts with observed_at NULL',
+      row0.data?.observed_at === null,
+      `observed_at=${JSON.stringify(row0.data?.observed_at)} created_at=${row0.data?.created_at}`)
 
   const setObs = async (iso: string) => {
     const r = await driverSession.rpc('set_violation_observed_at', {
@@ -183,6 +190,70 @@ async function main() {
       !!row1.data?.observed_at &&
       Math.abs(new Date(row1.data.observed_at).getTime() - new Date(inWindowIso).getTime()) < 2000,
       `stored ${row1.data?.observed_at}, sent ${inWindowIso}`)
+
+  // ── 4b. ONE SHOT (2026-12-20 ruling) ──────────────────────────────
+  // 🔴 ORDER MATTERS AND IS NOT INCIDENTAL. The three refusals above all
+  // return BEFORE the UPDATE, so none of them consumes the shot — which
+  // is why the accepted call could come last. This second accepted-shaped
+  // call is the first one that should hit already_set.
+  console.log('\n── 4b. the stamp is one-shot ───────────────────────────────')
+  const second = await setObs(new Date(Date.now() - 2 * 3600_000).toISOString())
+  chk('🔴 a second stamp by the same driver is refused', second.key === 'already_set',
+      `got ${second.key ?? JSON.stringify(second.raw.data)}`)
+  const row1b = await db.from('violations').select('observed_at').eq('id', vid).single()
+  // Assert the VALUE did not move, not just that a token came back — a
+  // refusal that still wrote would report the same token.
+  chk('…and the stored value did not move',
+      !!row1b.data?.observed_at &&
+      Math.abs(new Date(row1b.data.observed_at).getTime() - new Date(inWindowIso).getTime()) < 2000,
+      `stored ${row1b.data?.observed_at}, first value ${inWindowIso}`)
+
+  // ── 4c. THE ISSUING DRIVER ONLY ───────────────────────────────────
+  // Property scope alone let any driver assigned to the property stamp a
+  // colleague's draft, and A1 runs several drivers per property.
+  console.log('\n── 4c. another driver cannot stamp this draft ──────────────')
+  const v2 = await db.from('violations').insert({
+    plate: `ZZOT${Date.now().toString().slice(-6)}`, property: PROPERTY, company: COMPANY,
+    violation_type: 'No permit', driver_name: DRIVER_NAME, is_confirmed: false,
+  }).select('id').single()
+  if (v2.error || !v2.data) {
+    bail(`could not create the second canary (${v2.error?.message ?? 'no row'}). The issuing-driver half cannot be measured.`)
+  }
+  made.push(v2.data.id)
+  const byOtherStamp = await otherSession.rpc('set_violation_observed_at', {
+    p_violation_id: v2.data.id, p_observed_at: new Date(Date.now() - 3600_000).toISOString(),
+  })
+  const otherKey = (byOtherStamp.data as { error?: string } | null)?.error ?? null
+  // 🔴 EITHER refusal is correct and the gate says WHICH it got rather
+  // than accepting a vague pass: the other test driver's `drivers.name`
+  // is NULL, so it lands on the blank-name guard — which is the guard
+  // that stops two NULL names comparing EQUAL. A deployment where that
+  // driver has a name would land on not_the_issuing_driver instead.
+  chk('🔴 another driver cannot stamp this driver\'s draft',
+      otherKey === 'not_the_issuing_driver' || otherKey === 'issuing_driver_unknown',
+      `got ${otherKey ?? JSON.stringify(byOtherStamp.data)}`)
+  const v2row = await db.from('violations').select('observed_at').eq('id', v2.data.id).single()
+  chk('…and nothing was written', v2row.data?.observed_at === null,
+      `stored ${JSON.stringify(v2row.data?.observed_at)}`)
+
+  // ── 4d. THE STAMP WINDOW ──────────────────────────────────────────
+  // A draft that sat for an hour and then got a stamp is not the
+  // follow-up call to the create, whatever its range check says. Proved
+  // by back-dating created_at as the service role, which is the only way
+  // to age a row inside a gate run.
+  console.log('\n── 4d. the stamp window closes ─────────────────────────────')
+  const aged = await db.from('violations')
+    .update({ created_at: new Date(Date.now() - 45 * 60_000).toISOString() })
+    .eq('id', v2.data.id).select('id')
+  if ((aged.data ?? []).length !== 1) {
+    bail(`could not age the second canary (rows=${(aged.data ?? []).length}, error=${aged.error?.message ?? 'none'}). The stamp-window half cannot be measured.`)
+  }
+  const late = await driverSession.rpc('set_violation_observed_at', {
+    p_violation_id: v2.data.id, p_observed_at: new Date(Date.now() - 1800_000).toISOString(),
+  })
+  chk('🔴 a stamp 45 minutes after creation is refused',
+      (late.data as { error?: string } | null)?.error === 'stamp_window_closed',
+      `got ${(late.data as { error?: string } | null)?.error ?? JSON.stringify(late.data)}`)
 
   // ── 5. DIRECT WRITE ───────────────────────────────────────────────
   console.log('\n── 5. a direct UPDATE does not land ────────────────────────')
@@ -226,7 +297,6 @@ async function main() {
       (byDriver.data as { error?: string } | null)?.error === 'role_not_authorized',
       `got ${JSON.stringify(byDriver.data) ?? byDriver.error?.message}`)
 
-  const otherSession = await sessionAs(OTHER_DRIVER)
   const byOther = await otherSession.rpc('correct_violation_observed_at', {
     p_violation_id: vid,
     p_observed_at: new Date(Date.now() - 4 * 3600_000).toISOString(),

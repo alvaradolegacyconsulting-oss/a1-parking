@@ -119,17 +119,39 @@ BEGIN;
 -- ══════════════════════════════════════════════════════════════════════
 -- PART 1 — The column
 -- ══════════════════════════════════════════════════════════════════════
--- Two statements, deliberately. ADD COLUMN with an inline DEFAULT would
--- backfill every existing row with now(); ADD-then-SET-DEFAULT leaves
--- them NULL and still defaults every future insert.
+-- ADD COLUMN with an inline DEFAULT would backfill every existing row
+-- with now(), which is a lie about 270 violations nobody observed at
+-- that moment. So: no backfill.
 ALTER TABLE public.violations
   ADD COLUMN IF NOT EXISTS observed_at TIMESTAMPTZ;
 
+-- ══════════════════════════════════════════════════════════════════
+-- 🔴 AND NO COLUMN DEFAULT EITHER (revised 2026-12-20, second pass)
+-- ══════════════════════════════════════════════════════════════════
+-- The first version of this file set the column DEFAULT to now(), so
+-- "observed and recorded in the same breath" needed no extra write.
+-- That is incompatible with the ruling that the stamp is ONE SHOT and
+-- works only while `observed_at IS NULL`: with a DEFAULT, every row is
+-- born non-null, every stamp is refused as `already_set`, and the
+-- feature never works at all. The two cannot both be true.
+--
+-- The default goes, and it should: a default was the column quietly
+-- ASSERTING that someone observed the violation at the moment it was
+-- written, for every path including the ones where no human stated
+-- anything — the CA's direct insert and the driver client's fallback
+-- insert. NULL now means what it should mean: nobody stated an observed
+-- time. Every display already renders that as "not captured" rather
+-- than guessing.
+--
+-- The driver client is changed in the same commit to call
+-- set_violation_observed_at on EVERY submit, not only when the picker
+-- was moved off now — otherwise the common case would store NULL and
+-- every ordinary violation would read "not captured".
 ALTER TABLE public.violations
-  ALTER COLUMN observed_at SET DEFAULT now();
+  ALTER COLUMN observed_at DROP DEFAULT;
 
 COMMENT ON COLUMN public.violations.observed_at IS
-  'When the driver SAW the violation, as distinct from created_at, which is when the row was written. Jose ruling 2026-12-20. Defaults to now() so the common case (observed and recorded in the same breath) needs no extra write. NULL on every row created before 2026-12-20 — those display the recorded time alone, and NULL must never be rendered as a guess. Writable ONLY through set_violation_observed_at (driver, while the violation is still a draft) and correct_violation_observed_at (company admin, with a reason, logged): there is no INSERT or UPDATE column grant for it, and violations_observed_at_guard refuses a direct authenticated UPDATE. Carried forward verbatim by regenerate_tow_ticket — a regenerated ticket describes the same observation.';
+  'When the driver SAW the violation, as distinct from created_at, which is when the row was written. Jose ruling 2026-12-20. 🔴 NO COLUMN DEFAULT, on purpose: a default would make every row born non-null, which would make the one-shot stamp (which requires observed_at IS NULL) refuse every call — and more to the point it would have the column assert that someone observed the violation when the row was written, including on the paths where no human stated anything. NULL means nobody stated an observed time, and every display renders that as "not captured" rather than guessing. NULL on every row created before 2026-12-20. Writable ONLY through set_violation_observed_at (driver, while the violation is still a draft) and correct_violation_observed_at (company admin, with a reason, logged): there is no INSERT or UPDATE column grant for it, and violations_observed_at_guard refuses a direct authenticated UPDATE. Carried forward verbatim by regenerate_tow_ticket — a regenerated ticket describes the same observation.';
 
 
 -- ══════════════════════════════════════════════════════════════════════
@@ -244,16 +266,26 @@ AS $fn$
 DECLARE
   c_skew     CONSTANT INTERVAL := INTERVAL '5 minutes';
   c_lookback CONSTANT INTERVAL := INTERVAL '24 hours';
+  -- 🔴 HOW LONG AFTER CREATION THE STAMP MAY ARRIVE (2026-12-20 ruling:
+  -- "only within a few minutes of the violation's creation"). The client
+  -- calls this in the same breath as the create, so this is seconds in
+  -- practice; ten minutes is slack for a phone on bad signal in a
+  -- parking lot, not a window anyone can plan around.
+  c_stamp    CONSTANT INTERVAL := INTERVAL '10 minutes';
   v_role      TEXT;
   v_row       public.violations%ROWTYPE;
   v_assigned  TEXT[];
+  v_email     TEXT;
+  v_driver    public.drivers%ROWTYPE;
 BEGIN
   IF p_observed_at IS NULL THEN
     RETURN jsonb_build_object('error', 'observed_at_required');
   END IF;
 
   v_role := public.get_my_role();
-  IF v_role IS NULL THEN
+  v_email := lower(trim(coalesce(
+    nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'email', '')));
+  IF v_role IS NULL OR v_email = '' THEN
     RETURN jsonb_build_object('error', 'unauthenticated');
   END IF;
   IF v_role NOT IN ('driver', 'company_admin', 'admin') THEN
@@ -274,6 +306,28 @@ BEGIN
     RETURN jsonb_build_object('error', 'voided');
   END IF;
 
+  -- ── 🔴 ONE SHOT (2026-12-20 ruling) ─────────────────────────────
+  -- "Locked for drivers" has to mean locked, and refusing only a
+  -- CONFIRMED row did not deliver that: a draft lives between create and
+  -- submit, and in that gap the first version of this function let the
+  -- value be rewritten any number of times. A driver who can restate
+  -- when they observed something, after the fact, is a driver who can
+  -- move the timestamp the citation rests on — which is the whole reason
+  -- the CA correction RPC exists and demands a reason and writes an
+  -- audit row. This path writes no audit row, so it must be able to
+  -- happen exactly once.
+  IF v_row.observed_at IS NOT NULL THEN
+    RETURN jsonb_build_object('error', 'already_set');
+  END IF;
+
+  -- ── 🔴 WITHIN MINUTES OF CREATION ───────────────────────────────
+  -- This exists to be the follow-up call to the create, nothing else. A
+  -- draft that sat for an hour and then got a stamp is not that call,
+  -- whatever its range check says.
+  IF v_row.created_at IS NULL OR now() > v_row.created_at + c_stamp THEN
+    RETURN jsonb_build_object('error', 'stamp_window_closed');
+  END IF;
+
   -- Property scope — the create RPC's own branch, verbatim in effect.
   IF v_role = 'driver' THEN
     v_assigned := public.get_my_driver_assigned_properties();
@@ -283,6 +337,31 @@ BEGIN
     IF NOT (lower(trim(v_row.property)) = ANY (
       SELECT lower(trim(p)) FROM unnest(v_assigned) p)) THEN
       RETURN jsonb_build_object('error', 'property_not_authorized_for_driver');
+    END IF;
+
+    -- ── 🔴 THE ISSUING DRIVER ONLY (2026-12-20 ruling) ───────────
+    -- Property scope alone let ANY driver assigned to that property
+    -- stamp the observed time on a colleague's draft. A1 runs several
+    -- drivers on the same properties, so that was not theoretical.
+    --
+    -- Same approximation and the same NULL trap as add_violation_photo:
+    -- `violations` has no created_by_email, so the issuing driver is
+    -- matched on drivers.name against violations.driver_name, and BOTH
+    -- sides must be non-blank before they are compared — two NULLs
+    -- compare EQUAL under IS DISTINCT FROM, which would let a driver
+    -- with no name stamp any violation with no driver_name.
+    SELECT * INTO v_driver FROM public.drivers
+     WHERE lower(trim(email)) = v_email
+     ORDER BY id LIMIT 1;
+    IF v_driver.id IS NULL THEN
+      RETURN jsonb_build_object('error', 'driver_record_not_found');
+    END IF;
+    IF COALESCE(trim(v_row.driver_name), '') = ''
+       OR COALESCE(trim(v_driver.name), '') = '' THEN
+      RETURN jsonb_build_object('error', 'issuing_driver_unknown');
+    END IF;
+    IF lower(trim(v_row.driver_name)) <> lower(trim(v_driver.name)) THEN
+      RETURN jsonb_build_object('error', 'not_the_issuing_driver');
     END IF;
   ELSIF v_role = 'company_admin' THEN
     IF NOT EXISTS (
@@ -323,7 +402,7 @@ REVOKE ALL ON FUNCTION public.set_violation_observed_at(BIGINT, TIMESTAMPTZ) FRO
 GRANT EXECUTE ON FUNCTION public.set_violation_observed_at(BIGINT, TIMESTAMPTZ) TO authenticated;
 
 COMMENT ON FUNCTION public.set_violation_observed_at(BIGINT, TIMESTAMPTZ) IS
-  'Stamps violations.observed_at while the violation is still a draft. Callers: driver, company_admin, admin — the same role set and the same property-scope branch as driver_create_violation_with_snapshot, because stating when you observed something is not a wider authority than issuing the citation. Refuses a confirmed row (''locked for drivers after submitting''), a voided row, a future time beyond 5 minutes of clock skew, and anything more than 24 hours before the row was created. The range is checked here AND in violations_observed_at_guard on purpose: this function is DEFINER, so the trigger exempts it, and the trigger therefore cannot be the only check on the path the driver actually uses.';
+  '🔴 ONE SHOT. Stamps violations.observed_at exactly once, as the follow-up call to the create, while the violation is still a draft. Callers: driver, company_admin, admin — the same role set and the same property-scope branch as driver_create_violation_with_snapshot, because stating when you observed something is not a wider authority than issuing the citation. For a DRIVER it must additionally be the ISSUING driver (matched on drivers.name against violations.driver_name, both sides non-blank), because property scope alone let any driver on that property stamp a colleague''s draft. Refuses: a row that already HAS an observed_at (''already_set''), anything more than 10 minutes after the row was created (''stamp_window_closed''), a confirmed row (''locked for drivers after submitting''), a voided row, a future time beyond 5 minutes of clock skew, and anything more than 24 hours before the row was created. After those, the ONLY way the value changes is correct_violation_observed_at, which is company-admin only and demands a reason and writes an audit row — this function writes none, which is exactly why it may happen only once.';
 
 
 -- ══════════════════════════════════════════════════════════════════════

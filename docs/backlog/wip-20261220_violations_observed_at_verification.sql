@@ -37,7 +37,7 @@
 -- VERIFIED, not pass.
 -- ══════════════════════════════════════════════════════════════════════
 
--- ── G1 — the column exists, is nullable, and defaults to now() ───────
+-- ── G1 — the column exists, is nullable, and has NO default ─────────
 DO $g1$
 DECLARE
   v_type     TEXT;
@@ -62,8 +62,14 @@ BEGIN
   IF v_notnull THEN
     RAISE EXCEPTION 'VQ.G1: observed_at is NOT NULL. Every row created before today must stay NULL — a NOT NULL column would have forced a backfill that asserts an observation nobody made.';
   END IF;
-  IF COALESCE(v_default, '') NOT LIKE '%now()%' THEN
-    RAISE EXCEPTION 'VQ.G1: observed_at has no now() default (found %). Without it the ordinary path records no observation at all.', COALESCE(v_default, '<none>');
+  -- 🔴 INVERTED on the second pass. A now() default and a one-shot stamp
+  -- that requires `observed_at IS NULL` cannot both be true: with a
+  -- default every row is born non-null and every stamp is refused as
+  -- already_set. The default also had the column asserting that someone
+  -- observed the violation when the row was written, on paths where no
+  -- human stated anything. NULL means nobody stated a time.
+  IF v_default IS NOT NULL THEN
+    RAISE EXCEPTION 'VQ.G1: 🔴 observed_at has a DEFAULT (%). It must have none — with one, every row is born non-null and the one-shot stamp is refused as already_set on every call, so the feature never works.', v_default;
   END IF;
 END $g1$;
 
@@ -226,6 +232,28 @@ BEGIN
   IF position('observed_at_in_future' IN v_src) = 0
      OR position('observed_at_too_old' IN v_src) = 0 THEN
     RAISE EXCEPTION 'VQ.G5: the RPC no longer range-checks. The trigger exempts it (DEFINER ⇒ current_user is the owner), so the RPC is the ONLY check on the path the driver uses.';
+  END IF;
+
+  -- ── 🔴 ONE SHOT (2026-12-20 ruling) ─────────────────────────────
+  -- Three separate conditions, asserted separately, because any one of
+  -- them missing lets a driver restate the timestamp the citation rests
+  -- on — with no reason and no audit row, which is precisely what the
+  -- CA correction RPC was built to prevent.
+  IF v_src !~ 'v_row\.observed_at IS NOT NULL' OR position('already_set' IN v_src) = 0 THEN
+    RAISE EXCEPTION 'VQ.G5: 🔴 the RPC is NOT one-shot — it does not refuse a row that already has an observed_at. A draft lives between create and submit, and in that gap the value could be rewritten any number of times.';
+  END IF;
+  IF position('stamp_window_closed' IN v_src) = 0 OR v_src !~ 'created_at \+ c_stamp' THEN
+    RAISE EXCEPTION 'VQ.G5: 🔴 the RPC no longer bounds the stamp to minutes after creation. It exists to be the follow-up call to the create and nothing else.';
+  END IF;
+  IF position('not_the_issuing_driver' IN v_src) = 0
+     OR position('issuing_driver_unknown' IN v_src) = 0 THEN
+    RAISE EXCEPTION 'VQ.G5: 🔴 the driver branch no longer identifies the ISSUING driver. Property scope alone lets any driver on that property stamp a colleague''s draft, and A1 runs several drivers per property. Both refusals must be present: the blank-name guard is what stops two NULL names comparing EQUAL.';
+  END IF;
+  -- The stamp window must key on created_at, never on observed_at —
+  -- the driver supplies observed_at and could otherwise widen their own
+  -- window with it.
+  IF v_src ~ 'observed_at \+ c_stamp' THEN
+    RAISE EXCEPTION 'VQ.G5: 🔴 the stamp window keys on observed_at, which the caller supplies. It must key on created_at.';
   END IF;
 END $g5$;
 
