@@ -5766,12 +5766,29 @@ export default function CompanyAdminPortal() {
                       <p style={{ color:'#555', fontSize:'11px', margin:'0' }}>{formatDate(v.created_at)}</p>
                       <p style={{ color:'#444', fontSize:'10px', margin:'2px 0 0' }}>{formatTime(v.created_at)}</p>
                       <p style={{ color:'#555', fontSize:'9px', margin:'1px 0 0' }}>recorded</p>
-                      {/* Correct the observed time. Submitted, non-voided
-                          rows only — the RPC refuses a draft (the driver
-                          still owns it) and a voided row, so offering the
-                          button there would promise an action the server
-                          declines. */}
-                      {v.is_confirmed && !v.voided_at && (
+                      {/* 🔴 THE COMMENT HERE WAS FALSE, MEASURED 2026-12-21.
+                          It said this was gated to submitted rows because
+                          "the RPC refuses a draft (the driver still owns
+                          it)". correct_violation_observed_at has NO
+                          is_confirmed check -- it refuses only a voided row.
+                          Canaried as a real company admin against a real
+                          draft: it succeeded and returned
+                          {"ok":true,"previous":null,...}.
+
+                          The gate it justified created a dead end. A draft
+                          whose stamp failed cannot be fixed by the driver
+                          either -- set_violation_observed_at closes 10
+                          minutes after creation -- so violations #666 and
+                          #667 had NO path to an observed time at all: the
+                          only role the server allows was the one role the
+                          UI did not offer it to.
+
+                          Now gated on `!voided_at` alone, which is what the
+                          server actually enforces. A CA who sets a draft's
+                          time before the driver submits is still logged with
+                          a reason, and the driver's later stamp returns
+                          `already_set`, which now has copy that says so. */}
+                      {!v.voided_at && (
                         <button
                           onClick={() => setCorrectingObserved({
                             id: v.id, recorded_at: v.created_at,
@@ -5779,7 +5796,11 @@ export default function CompanyAdminPortal() {
                           })}
                           style={{ background:'transparent', border:'1px solid #2a2f3d', borderRadius:'4px', color:'#888', fontSize:'9px', padding:'2px 6px', marginTop:'3px', cursor:'pointer' }}
                         >
-                          Correct observed time
+                          {/* "Set" when there is nothing to correct yet --
+                              calling it "Correct" on a row with no observed
+                              time asks the CA to fix something that was
+                              never recorded. */}
+                          {v.observed_at ? 'Correct observed time' : 'Set observed time'}
                         </button>
                       )}
                     </div>

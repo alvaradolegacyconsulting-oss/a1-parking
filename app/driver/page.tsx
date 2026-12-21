@@ -7,7 +7,7 @@ import SupportContact from '../components/SupportContact'
 import { normalizePlate } from '../lib/plate'
 import { escapeIlikeValue } from '../lib/supabase-query-escape'
 import { formatTicketNumber } from '../lib/format-ticket-number'
-import { formatTimestamp, formatDate, formatTime, formatDateTimeShort, hasDistinctObservedTime, observedRecordedFull } from '../lib/format-time'
+import { formatTimestamp, formatDate, formatTime, formatDateTimeShort, observedRecordedFull } from '../lib/format-time'
 import { observedWindow, toLocalInputValue, fromLocalInputValue, checkObservedWindow, observedErrorCopy, OBSERVED_LOOKBACK_HOURS } from '../lib/observed-time'
 import { TOW_REASONS, RESTRICTED_ON_OVERRIDE, displayTowReason, OTHER_NOTE_MIN_LENGTH, type TowReasonCode } from '../lib/tow-reasons'
 import { uploadVideoResumable } from '../lib/video-upload'
@@ -3735,22 +3735,33 @@ export default function DriverPortal() {
                     <p style={{ color: '#aaa', fontSize: '11px', margin: '3px 0 0' }}>{displayTowReason(v.violation_type)}</p>
                   </div>
                   <div style={{ textAlign: 'right' }}>
-                    {/* Observed vs recorded (Jose 2026-12-20). The card
-                        keeps showing the RECORDED time in the position it
-                        always occupied — the observed line is added above
-                        it, and only when the two differ. Never the other
-                        way round: the recorded time is never hidden. */}
-                    {hasDistinctObservedTime(v.observed_at as string | null, v.created_at) && (
+                    {/* Observed vs recorded (Jose 2026-12-20; made
+                        UNCONDITIONAL 2026-12-21). The card keeps showing the
+                        RECORDED time in the position it always occupied —
+                        the observed line sits above it and the recorded time
+                        is never hidden.
+
+                        🔴 It used to render only when the two differed by a
+                        minute or more, which hid the one fact this card is
+                        the driver's only way to check: whether their stamp
+                        landed at all. On 2026-12-21 a driver's stamp failed
+                        silently (issuing_driver_unknown, from a NULL
+                        drivers.name) and this card looked exactly the same
+                        as a successful one. "Observed not captured" is now
+                        stated outright, so a driver can see the difference
+                        while the 10-minute window is still open and tell
+                        someone. */}
+                    {v.observed_at ? (
                       <p style={{ color: '#fbbf24', fontSize: '10px', margin: '0 0 2px' }}>
                         Observed {formatDateTimeShort(v.observed_at as string)}
                         {v.observed_at_corrected_at ? <span style={{ color:'#888' }}> · corrected</span> : null}
                       </p>
+                    ) : (
+                      <p style={{ color: '#555', fontSize: '10px', margin: '0 0 2px' }}>Observed not captured</p>
                     )}
                     <p style={{ color: '#555', fontSize: '11px', margin: '0' }}>{formatDate(v.created_at)}</p>
                     <p style={{ color: '#444', fontSize: '10px', margin: '2px 0 0' }}>{formatTime(v.created_at)}</p>
-                    {hasDistinctObservedTime(v.observed_at as string | null, v.created_at) && (
-                      <p style={{ color: '#555', fontSize: '9px', margin: '1px 0 0' }}>recorded</p>
-                    )}
+                    <p style={{ color: '#555', fontSize: '9px', margin: '1px 0 0' }}>recorded</p>
                   </div>
                 </div>
 
