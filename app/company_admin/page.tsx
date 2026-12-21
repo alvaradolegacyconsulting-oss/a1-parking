@@ -23,7 +23,7 @@ import { guardEmail } from '../lib/email-guard'
 import { scrollAndFocusEditPanel } from '../lib/scroll-focus-edit'
 import { useResolvedLogo, getCachedLogoUrl, getPlatformLogoUrl } from '../lib/logo'
 import { getCompanyContext, getLimit, isUnderLimit, getUpgradePrompt, hasFeature, getCachedCompanyId, getEffectivePropertyLimit, limitIsUnlimited } from '../lib/tier'
-import { formatTimestamp, formatDate, formatDateLong, formatTime, formatDateTimeShort, hasDistinctObservedTime, observedRecordedFull } from '../lib/format-time'
+import { formatTimestamp, formatDate, formatDateLong, formatTime, formatDateTimeShort, observedRecordedFull } from '../lib/format-time'
 import ObservedTimeCorrectionDialog from '../components/ObservedTimeCorrectionDialog'
 import ViolationPhotoGrid from '../components/ViolationPhotoGrid'
 import PhotoHideDialog from '../components/PhotoHideDialog'
@@ -5767,20 +5767,27 @@ export default function CompanyAdminPortal() {
                   </div>
                   <div style={{ textAlign:'right', display:'flex', flexDirection:'column', alignItems:'flex-end', gap:'6px' }}>
                     <div>
-                      {/* Observed vs recorded (Jose 2026-12-20). Recorded
-                          stays where it was; observed is added above it,
-                          and only when the two differ. */}
-                      {hasDistinctObservedTime(v.observed_at as string | null, v.created_at) && (
+                      {/* Observed vs recorded (Jose 2026-12-20, made
+                          UNCONDITIONAL 2026-12-21). It used to render only
+                          when the two differed by a minute or more, so on the
+                          ordinary same-breath violation the CA saw no
+                          observed line and could not tell whether the stamp
+                          had been captured or had silently failed — which is
+                          exactly the state the 2026-12-21 issuing-driver bug
+                          produced. An absent observed time now SAYS it is
+                          absent rather than looking identical to a captured
+                          one. */}
+                      {v.observed_at ? (
                         <p style={{ color:'#fbbf24', fontSize:'10px', margin:'0 0 2px' }}>
                           Observed {formatDateTimeShort(v.observed_at as string)}
-                        {v.observed_at_corrected_at ? <span style={{ color:'#888' }}> · corrected</span> : null}
+                          {v.observed_at_corrected_at ? <span style={{ color:'#888' }}> · corrected</span> : null}
                         </p>
+                      ) : (
+                        <p style={{ color:'#555', fontSize:'10px', margin:'0 0 2px' }}>Observed not captured</p>
                       )}
                       <p style={{ color:'#555', fontSize:'11px', margin:'0' }}>{formatDate(v.created_at)}</p>
                       <p style={{ color:'#444', fontSize:'10px', margin:'2px 0 0' }}>{formatTime(v.created_at)}</p>
-                      {hasDistinctObservedTime(v.observed_at as string | null, v.created_at) && (
-                        <p style={{ color:'#555', fontSize:'9px', margin:'1px 0 0' }}>recorded</p>
-                      )}
+                      <p style={{ color:'#555', fontSize:'9px', margin:'1px 0 0' }}>recorded</p>
                       {/* Correct the observed time. Submitted, non-voided
                           rows only — the RPC refuses a draft (the driver
                           still owns it) and a voided row, so offering the

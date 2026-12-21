@@ -45,7 +45,7 @@ import { PLATE_STATUS_META, type PlateStatus } from '../lib/plate-status'
 import { escapeIlikeValue } from '../lib/supabase-query-escape'
 import { classifyResidentsRead } from '../lib/residents-read-state'
 import { pageAll } from '../lib/paged-read'
-import { formatTimestamp, formatDate, formatTime, formatDateTimeShort, hasDistinctObservedTime, observedRecordedFull } from '../lib/format-time'
+import { formatTimestamp, formatDate, formatTime, observedRecordedFull } from '../lib/format-time'
 import ViolationPhotoGrid from '../components/ViolationPhotoGrid'
 import { TowReferenceBlock } from '../components/TowReferenceDialog'
 import { VIOLATION_PHOTO_SELECT, VIOLATION_VIDEO_SELECT, type PhotoRow, isPhotoVisible, addedLaterLabel } from '../lib/violation-photos'
@@ -4393,11 +4393,17 @@ export default function ManagerPortal() {
                 <div key={i} style={{ display:'flex', justifyContent:'space-between', padding:'8px 0', borderBottom:'1px solid #1e2535' }}>
                   <span style={{ color:'#f44336', fontFamily:'Courier New', fontSize:'13px', fontWeight:'bold' }}>{v.plate}</span>
                   <span style={{ color:'#aaa', fontSize:'12px' }}>{displayTowReason(v.violation_type)}</span>
-                  <span style={{ color:'#555', fontSize:'11px', textAlign:'right' }} title={observedRecordedFull(v.observed_at, v.created_at)}>
+                  {/* Unconditional as of 2026-12-21, to match the main
+                      Violations list. It used to appear only when observed
+                      and recorded differed by a minute or more, so on the
+                      ordinary same-breath violation a manager saw nothing
+                      and could not tell the stamp had been captured at all. */}
+                  <span style={{ color:'#555', fontSize:'11px', textAlign:'right' }}>
                     {formatDate(v.created_at)}
-                    {hasDistinctObservedTime(v.observed_at, v.created_at) && (
-                      <span style={{ color:'#fbbf24', fontSize:'9px', display:'block' }}>obs. {formatDateTimeShort(v.observed_at)}{v.observed_at_corrected_at ? <span style={{ color:'#888' }}> · corrected</span> : null}</span>
-                    )}
+                    <span style={{ color: v.observed_at ? '#fbbf24' : '#555', fontSize:'9px', display:'block' }}>
+                      {observedRecordedFull(v.observed_at, v.created_at)}
+                      {v.observed_at_corrected_at ? <span style={{ color:'#888' }}> · corrected</span> : null}
+                    </span>
                   </span>
                 </div>
               ))}
@@ -5832,7 +5838,24 @@ export default function ManagerPortal() {
                   )}
                   <div style={{ display:'flex', justifyContent:'space-between', marginBottom:'8px' }}>
                     <p style={{ color:'#f44336', fontFamily:'Courier New', fontSize:'18px', fontWeight:'bold', margin:'0' }}>{v.plate}</p>
-                    <p style={{ color:'#555', fontSize:'11px', margin:'0' }}>{formatDate(v.created_at)}</p>
+                    {/* 🔴 OBSERVED ON EVERY CARD (Jose 2026-12-21). This list
+                        showed the recorded DATE alone -- no observed time at
+                        all, with or without a tow ticket -- which is what the
+                        manager actually works from. The dashboard's top-3
+                        widget had it and this did not, so the portal
+                        disagreed with itself.
+
+                        observedRecordedFull, not the compact form: it prints
+                        both halves whenever an observed time exists, and the
+                        recorded half ALONE when it does not, so a card never
+                        leaves "no Observed label" ambiguous between "not
+                        captured" and "same as recorded". Every violation
+                        before 2026-12-21 reads as recorded-only, which is the
+                        honest rendering rather than a guess. */}
+                    <p style={{ color:'#555', fontSize:'11px', margin:'0', textAlign:'right' }}>
+                      {observedRecordedFull(v.observed_at, v.created_at)}
+                      {v.observed_at_corrected_at ? <span style={{ color:'#888' }}> · corrected</span> : null}
+                    </p>
                   </div>
                   <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:'6px', fontSize:'12px' }}>
                     <div><span style={{ color:'#555' }}>Type</span><br/><span style={{ color:'#aaa' }}>{displayTowReason(v.violation_type)}</span></div>

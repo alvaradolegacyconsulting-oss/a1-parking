@@ -154,6 +154,39 @@ async function main() {
         missing.length ? `🔴 no copy for: ${missing.join(', ')} — each prints the generic fallback` : `${mapped.size} mapped`)
   }
 
+  // ── SOURCE — the operator lists show observed time on EVERY card ──
+  // 🔴 Jose 2026-12-21: the manager's Violations list showed the recorded
+  // DATE alone, and the dashboard widget showed an observed line only
+  // when the two timestamps differed by a minute or more. On the
+  // ordinary same-breath violation that renders nothing, so a manager
+  // cannot tell a captured stamp from one that silently failed -- which
+  // is the exact state the issuing-driver bug produced that morning.
+  //
+  // Scoped to the two surfaces the ruling names. driver / resident /
+  // history still use the compact collapse deliberately; widening this
+  // gate to them would assert a decision Jose has not made.
+  console.log('── source: operator lists render observed unconditionally ───')
+  for (const f of ['app/manager/page.tsx', 'app/company_admin/page.tsx']) {
+    let src: string
+    try { src = readFileSync(f, 'utf8') } catch {
+      bail(`cannot read ${f}, so the list-card rendering is UNMEASURED — not clean`)
+      continue
+    }
+    // Strip // and /* */ comments, keeping newlines, so a comment that
+    // names the helper cannot satisfy or break the assertion.
+    const code = src
+      .replace(/\/\*[\s\S]*?\*\//g, m => m.replace(/[^\n]/g, ' '))
+      .replace(/\/\/[^\n]*/g, '')
+    const gated = [...code.matchAll(/hasDistinctObservedTime/g)].length
+    chk(`${f}: no card gates the observed line on the two times differing`,
+        gated === 0,
+        gated === 0 ? 'none' : `🔴 ${gated} call(s) left — those cards render nothing on a same-breath violation`)
+    const renders = [...code.matchAll(/observedRecordedFull|Observed not captured/g)].length
+    chk(`${f}: renders the observed/recorded line`,
+        renders > 0,
+        `${renders} render site(s)`)
+  }
+
   // ── PREFLIGHT ─────────────────────────────────────────────────────
   console.log('── preflight ───────────────────────────────────────────────')
 
