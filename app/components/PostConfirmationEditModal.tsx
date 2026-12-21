@@ -37,6 +37,7 @@ type ModalViolation = {
   vehicle_model: string | null
   created_at: string | null
   observed_at: string | null
+  observed_at_corrected_at: string | null
   // B175 — when populated, the violation is voided; this modal refuses
   // media edits on voided violations (the row is treated as not-in-
   // effect; further edits would mislead the audit trail).
@@ -93,7 +94,7 @@ export default function PostConfirmationEditModal({
   async function load(id: number) {
     setLoading(true)
     const { data, error } = await supabase.from('violations')
-      .select('id, plate, violation_type, property, location, notes, driver_name, vehicle_color, vehicle_make, vehicle_model, created_at, observed_at, voided_at, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
+      .select('id, plate, violation_type, property, location, notes, driver_name, vehicle_color, vehicle_make, vehicle_model, created_at, observed_at, observed_at_corrected_at, voided_at, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
       .eq('id', id)
       .single()
     setLoading(false)
@@ -119,6 +120,7 @@ export default function PostConfirmationEditModal({
       vehicle_model: data.vehicle_model,
       created_at: data.created_at,
       observed_at: data.observed_at ?? null,
+      observed_at_corrected_at: data.observed_at_corrected_at ?? null,
       voided_at: (data as { voided_at?: string | null }).voided_at ?? null,
       photos: activePhotos.map(p => ({ id: p.id, url: p.photo_url })),
       video: activeVideos[0]
@@ -231,6 +233,9 @@ export default function PostConfirmationEditModal({
                   <p style={fieldLabel}>Observed</p>
                   <p style={{ ...fieldVal, color: violation.observed_at ? '#fbbf24' : undefined }}>
                     {violation.observed_at ? formatTimestamp(violation.observed_at) : 'not captured'}
+                    {violation.observed_at_corrected_at && (
+                      <span style={{ color: '#888', fontWeight: 'normal' }}> · corrected</span>
+                    )}
                   </p>
                 </div>
               </div>

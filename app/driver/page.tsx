@@ -590,7 +590,7 @@ export default function DriverPortal() {
       // B78 Path A: SELECT widened with vehicle_* so drafts-resume-then-confirm
       // path carries the at-scene fields into ReviewViolation → ticketTarget.
       const { data } = await supabase.from('violations')
-        .select('id, plate, violation_type, property, location, notes, driver_name, created_at, observed_at, vehicle_color, vehicle_make, vehicle_model, vehicle_year, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
+        .select('id, plate, violation_type, property, location, notes, driver_name, created_at, observed_at, observed_at_corrected_at, vehicle_color, vehicle_make, vehicle_model, vehicle_year, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
         .eq('is_confirmed', false)
         .eq('driver_name', d.name)
         .gte('created_at', since)
@@ -1752,7 +1752,7 @@ export default function DriverPortal() {
     // B78 Path A: SELECT widened with vehicle_color/make/model/year so the
     // refreshed ReviewViolation carries the at-scene fields downstream.
     const { data, error } = await supabase.from('violations')
-      .select('id, plate, violation_type, property, location, notes, video_url, driver_name, created_at, observed_at, vehicle_color, vehicle_make, vehicle_model, vehicle_year, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
+      .select('id, plate, violation_type, property, location, notes, video_url, driver_name, created_at, observed_at, observed_at_corrected_at, vehicle_color, vehicle_make, vehicle_model, vehicle_year, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
       .eq('id', reviewViolation.id)
       .single()
     if (error || !data) { console.error('[refetchReviewViolation] failed:', error?.message); return }
@@ -1824,7 +1824,7 @@ export default function DriverPortal() {
     if (!driver?.name) { setUnconfirmedDrafts([]); return }
     const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
     const { data } = await supabase.from('violations')
-      .select('id, plate, violation_type, property, location, notes, driver_name, created_at, observed_at, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
+      .select('id, plate, violation_type, property, location, notes, driver_name, created_at, observed_at, observed_at_corrected_at, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
       .eq('is_confirmed', false)
       .eq('driver_name', driver.name)
       .gte('created_at', since)
@@ -3719,6 +3719,7 @@ export default function DriverPortal() {
                     {hasDistinctObservedTime(v.observed_at as string | null, v.created_at) && (
                       <p style={{ color: '#fbbf24', fontSize: '10px', margin: '0 0 2px' }}>
                         Observed {formatDateTimeShort(v.observed_at as string)}
+                        {v.observed_at_corrected_at ? <span style={{ color:'#888' }}> · corrected</span> : null}
                       </p>
                     )}
                     <p style={{ color: '#555', fontSize: '11px', margin: '0' }}>{formatDate(v.created_at)}</p>

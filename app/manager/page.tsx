@@ -4378,7 +4378,7 @@ export default function ManagerPortal() {
                   <span style={{ color:'#555', fontSize:'11px', textAlign:'right' }} title={observedRecordedFull(v.observed_at, v.created_at)}>
                     {formatDate(v.created_at)}
                     {hasDistinctObservedTime(v.observed_at, v.created_at) && (
-                      <span style={{ color:'#fbbf24', fontSize:'9px', display:'block' }}>obs. {formatDateTimeShort(v.observed_at)}</span>
+                      <span style={{ color:'#fbbf24', fontSize:'9px', display:'block' }}>obs. {formatDateTimeShort(v.observed_at)}{v.observed_at_corrected_at ? <span style={{ color:'#888' }}> · corrected</span> : null}</span>
                     )}
                   </span>
                 </div>

@@ -64,6 +64,7 @@ interface PmViolation {
   // widened (wip-20261220_ticket_rpcs_observed_and_photo_provenance.sql).
   // Optional on purpose so this page is correct either way.
   observed_at?: string | null
+  observed_at_corrected_at?: string | null
   tow_ticket_generated_at: string | null
   was_authorized_at_time: boolean | null
   decline_reason: string | null
@@ -202,7 +203,10 @@ function PmTicketView({ violation: v, photos }: { violation: PmViolation; photos
           <Field label="Recorded" value={createdAt} />
           <Field
             label="Observed"
-            value={v.observed_at ? formatTimestamp(v.observed_at) : 'Not captured'}
+            value={
+              (v.observed_at ? formatTimestamp(v.observed_at) : 'Not captured') +
+              (v.observed_at_corrected_at ? ' (corrected)' : '')
+            }
           />
           {v.was_authorized_at_time != null ? (
             <Field label="Authorized at time" value={v.was_authorized_at_time ? 'Yes' : 'No'} />

@@ -220,7 +220,7 @@ export default function History() {
                 {/* Observed vs recorded (Jose 2026-12-20). Recorded keeps
                     its place; observed is added above it when they differ. */}
                 {hasDistinctObservedTime(v.observed_at, v.created_at) && (
-                  <p style={{ color:'#fbbf24', fontSize:'10px', margin:'0 0 2px' }}>Observed {formatDateTimeShort(v.observed_at)}</p>
+                  <p style={{ color:'#fbbf24', fontSize:'10px', margin:'0 0 2px' }}>Observed {formatDateTimeShort(v.observed_at)}{v.observed_at_corrected_at ? <span style={{ color:'#888' }}> · corrected</span> : null}</p>
                 )}
                 <p style={{ color:'#555', fontSize:'11px', margin:'0' }}>{formatDate(v.created_at)}</p>
                 {v.tow_ticket_generated && (

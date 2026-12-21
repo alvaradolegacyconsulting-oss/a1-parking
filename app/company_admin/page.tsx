@@ -24,6 +24,7 @@ import { scrollAndFocusEditPanel } from '../lib/scroll-focus-edit'
 import { useResolvedLogo, getCachedLogoUrl, getPlatformLogoUrl } from '../lib/logo'
 import { getCompanyContext, getLimit, isUnderLimit, getUpgradePrompt, hasFeature, getCachedCompanyId, getEffectivePropertyLimit, limitIsUnlimited } from '../lib/tier'
 import { formatTimestamp, formatDate, formatDateLong, formatTime, formatDateTimeShort, hasDistinctObservedTime, observedRecordedFull } from '../lib/format-time'
+import ObservedTimeCorrectionDialog from '../components/ObservedTimeCorrectionDialog'
 import { readCompanyGateRow, unverifiedHref } from '../lib/account-state-read'
 import { propertyCapMessage } from '../lib/property-cap-message'
 
@@ -270,6 +271,11 @@ export default function CompanyAdminPortal() {
   const streamRef = useRef<MediaStream | null>(null)
   const [showViolation, setShowViolation] = useState(false)
   const [violation, setViolation] = useState({ type: '', location: '', notes: '', property: '', vehicle_color: '', vehicle_make: '', vehicle_model: '', vehicle_year: '' })
+  // Observed-time correction (Jose 2026-12-20). CA-only; the RPC is the
+  // permission boundary, this just opens the dialog.
+  const [correctingObserved, setCorrectingObserved] = useState<
+    { id: number; recorded_at: string; observed_at: string | null } | null
+  >(null)
   // B71: decline-and-proceed state. Mirrors driver/page.tsx semantics.
   // B214: 'guest' added for guest_authorized plate scans (manager-vetted
   // multi-week authorizations). Same B71 override path as resident/visitor.
@@ -3936,7 +3942,7 @@ export default function CompanyAdminPortal() {
     if (!reviewViolation) return
     // B78 Path A: SELECT widened + ReviewViolation construction carries vehicle_*.
     const { data, error } = await supabase.from('violations')
-      .select('id, plate, violation_type, property, location, notes, video_url, driver_name, created_at, observed_at, vehicle_color, vehicle_make, vehicle_model, vehicle_year, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
+      .select('id, plate, violation_type, property, location, notes, video_url, driver_name, created_at, observed_at, observed_at_corrected_at, vehicle_color, vehicle_make, vehicle_model, vehicle_year, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
       .eq('id', reviewViolation.id)
       .single()
     if (error || !data) { console.error('[refetchReviewViolation] failed:', error?.message); return }
@@ -4045,7 +4051,7 @@ export default function CompanyAdminPortal() {
     const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
     // B78 Path A: SELECT widened + draft array carries vehicle_*.
     const { data } = await supabase.from('violations')
-      .select('id, plate, violation_type, property, location, notes, driver_name, created_at, observed_at, vehicle_color, vehicle_make, vehicle_model, vehicle_year, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
+      .select('id, plate, violation_type, property, location, notes, driver_name, created_at, observed_at, observed_at_corrected_at, vehicle_color, vehicle_make, vehicle_model, vehicle_year, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
       .eq('is_confirmed', false)
       .ilike('driver_name', role.email)
       .gte('created_at', since)
@@ -5710,12 +5716,29 @@ export default function CompanyAdminPortal() {
                       {hasDistinctObservedTime(v.observed_at as string | null, v.created_at) && (
                         <p style={{ color:'#fbbf24', fontSize:'10px', margin:'0 0 2px' }}>
                           Observed {formatDateTimeShort(v.observed_at as string)}
+                        {v.observed_at_corrected_at ? <span style={{ color:'#888' }}> · corrected</span> : null}
                         </p>
                       )}
                       <p style={{ color:'#555', fontSize:'11px', margin:'0' }}>{formatDate(v.created_at)}</p>
                       <p style={{ color:'#444', fontSize:'10px', margin:'2px 0 0' }}>{formatTime(v.created_at)}</p>
                       {hasDistinctObservedTime(v.observed_at as string | null, v.created_at) && (
                         <p style={{ color:'#555', fontSize:'9px', margin:'1px 0 0' }}>recorded</p>
+                      )}
+                      {/* Correct the observed time. Submitted, non-voided
+                          rows only — the RPC refuses a draft (the driver
+                          still owns it) and a voided row, so offering the
+                          button there would promise an action the server
+                          declines. */}
+                      {v.is_confirmed && !v.voided_at && (
+                        <button
+                          onClick={() => setCorrectingObserved({
+                            id: v.id, recorded_at: v.created_at,
+                            observed_at: (v.observed_at as string | null) ?? null,
+                          })}
+                          style={{ background:'transparent', border:'1px solid #2a2f3d', borderRadius:'4px', color:'#888', fontSize:'9px', padding:'2px 6px', marginTop:'3px', cursor:'pointer' }}
+                        >
+                          Correct observed time
+                        </button>
                       )}
                     </div>
                     {/* B219 Layer 2a status control. NOT rendered on voided
@@ -10118,6 +10141,24 @@ export default function CompanyAdminPortal() {
           // removed re-renders with the updated v.photos / v.video_url state.
           // 2026-07-29 Activity scope fix: portfolio-wide refetch (see fetchViolations comment).
     fetchViolations((properties || []).map(p => p.name).filter(Boolean))
+        }}
+      />
+
+      {/* Observed-time correction (Jose 2026-12-20). CA-only. */}
+      <ObservedTimeCorrectionDialog
+        open={correctingObserved != null}
+        violationId={correctingObserved?.id ?? 0}
+        recordedAt={correctingObserved?.recorded_at ?? ''}
+        observedAt={correctingObserved?.observed_at ?? null}
+        userEmail={role?.email || user?.email || ''}
+        onCancel={() => setCorrectingObserved(null)}
+        onCorrected={() => {
+          setCorrectingObserved(null)
+          // Refetch rather than patching local state: the correction also
+          // sets observed_at_corrected_at, which drives the marker, and a
+          // local patch that set one without the other would show a
+          // corrected time with no sign it had been corrected.
+          fetchViolations((properties || []).map(p => p.name).filter(Boolean))
         }}
       />
 
