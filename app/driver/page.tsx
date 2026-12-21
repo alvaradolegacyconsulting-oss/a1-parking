@@ -1678,7 +1678,6 @@ export default function DriverPortal() {
     const observedPicked = fromLocalInputValue(observedLocal)
     if (newV && observedPicked) {
       const now = new Date()
-      const movedOffNow = Math.abs(observedPicked.getTime() - now.getTime()) >= 60_000
       const windowProblem = checkObservedWindow(observedPicked, now, now)
       if (windowProblem) {
         // The picker's own min/max should make this unreachable; it is
@@ -1689,7 +1688,18 @@ export default function DriverPortal() {
           observed: observedPicked.toISOString(), problem: windowProblem,
         })
         alert(observedErrorCopy(windowProblem))
-      } else if (movedOffNow) {
+      } else {
+        // 🔴 STAMPED ON EVERY SUBMIT, not only when the picker moved.
+        // The column has NO default (see the migration), so skipping the
+        // call when the driver leaves the picker at "now" would store
+        // NULL and every ordinary violation would read "not captured".
+        // And the stamp is the record that a driver STATED the time —
+        // which is a different fact from the row's own created_at, even
+        // when the two are the same second.
+        //
+        // The RPC is one-shot and bounded to minutes after creation, so
+        // this is the only chance to make the call; it is deliberately
+        // made before anything that could navigate away.
         const obsIso = observedPicked.toISOString()
         const obsRes = await supabase.rpc('set_violation_observed_at', {
           p_violation_id: newV.id,
