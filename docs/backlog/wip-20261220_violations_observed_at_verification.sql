@@ -29,12 +29,15 @@
 -- the RPCs. 🔴 Treat THIS file as half the verification. Both halves
 -- are required before the UI is trusted.
 --
--- 🔴 PROBE HYGIENE. The probe row is written against the Test-LEGACY
--- property named below and rolled back. It never touches an A1 row or
--- an A1 property, and it does not UPDATE any existing row. If the
--- property name below does not resolve, G-EXEC raises rather than
--- quietly skipping — a gate whose setup fails must report NOTHING
--- VERIFIED, not pass.
+-- 🔴 PROBE HYGIENE. The probe row is written against ONE named
+-- property — 'Test Legacy Property' on Test-LEGACY, the same one
+-- scripts/uat.ts pins to — and rolled back. It never touches an A1 row
+-- or an A1 property, and it does not UPDATE any existing row. There is
+-- no fallback to "some other non-production property": that fallback is
+-- what made the 2026-12-20 run pick a DEACTIVATED property and die on a
+-- 23514 from the dead-property guard. If the named property is missing,
+-- not a test tenant, or deactivated, G-EXEC raises SETUP FAILED —
+-- NOTHING VERIFIED rather than quietly measuring something else.
 -- ══════════════════════════════════════════════════════════════════════
 
 -- ── G1 — the column exists, is nullable, and has NO default ─────────
@@ -302,27 +305,67 @@ BEGIN;
 
 DO $gx$
 DECLARE
+  c_company  CONSTANT TEXT := 'Test-LEGACY';
+  c_name     CONSTANT TEXT := 'Test Legacy Property';
   v_property TEXT;
+  v_active   BOOLEAN;
+  v_env      TEXT;
   v_id       BIGINT;
   v_stored   TIMESTAMPTZ;
   v_wild     TIMESTAMPTZ := now() - INTERVAL '400 days';
 BEGIN
   -- 🔴 Setup first, and it must FAIL LOUDLY. A probe that silently
   -- skips leaves a green run that measured nothing.
-  SELECT p.name INTO v_property
+  --
+  -- 🔴 PINNED TO ONE NAMED PROPERTY (2026-12-21), NOT "the first
+  -- non-production one". The first version ordered by name and took
+  -- whatever came out, which on this database is "Alias Probe Two" — a
+  -- DEACTIVATED Test-LEGACY property. reject_violation_at_dead_property
+  -- refused the insert with 23514 'Enforcement is not active at Alias
+  -- Probe Two', the paste stopped there, and G7 and the PASS row never
+  -- ran. The gate asked "can the owner write an out-of-range
+  -- observed_at" and got an answer about something else entirely.
+  --
+  -- "Not production" was never a strong enough condition for a probe
+  -- target: a deactivated property, or a name matching no property at
+  -- all, is unenforceable too — absence is not permission. This is the
+  -- same property scripts/uat.ts pins to, so both halves of the
+  -- verification write against the same tenant.
+  SELECT p.name, p.is_active, c.company_env
+    INTO v_property, v_active, v_env
     FROM public.properties p
     JOIN public.companies c ON lower(trim(c.name)) = lower(trim(p.company))
-   WHERE c.company_env <> 'production'
-   ORDER BY p.name
-   LIMIT 1;
+   WHERE lower(trim(p.company)) = lower(trim(c_company))
+     AND lower(trim(p.name))    = lower(trim(c_name));
 
   IF v_property IS NULL THEN
-    RAISE EXCEPTION 'VQ.G-EXEC SETUP FAILED — NOTHING VERIFIED: no property belonging to a non-production company was found. The probe will not be written against a production tenant.';
+    RAISE EXCEPTION 'VQ.G-EXEC SETUP FAILED — NOTHING VERIFIED: no property named "%" on company "%". The probe deliberately does NOT fall back to another property — the fallback is what picked a deactivated one.', c_name, c_company;
+  END IF;
+  -- 🔴 company_env = 'test', not merely <> 'production'. A probe row is
+  -- written against a test tenant or it is not written.
+  IF v_env IS DISTINCT FROM 'test' THEN
+    RAISE EXCEPTION 'VQ.G-EXEC SETUP FAILED — NOTHING VERIFIED: company "%" has company_env = %, expected test.', c_company, COALESCE(v_env, 'NULL');
+  END IF;
+  IF NOT COALESCE(v_active, false) THEN
+    RAISE EXCEPTION 'VQ.G-EXEC SETUP FAILED — NOTHING VERIFIED: property "%" is deactivated (is_active = %). reject_violation_at_dead_property would refuse the probe with 23514, which says nothing about observed_at. Point c_name at an active Test-LEGACY property.', v_property, COALESCE(v_active::TEXT, 'NULL');
+  END IF;
+  -- And then ask the predicate the trigger ITSELF asks, rather than the
+  -- proxy for it read above. is_active is the reason; this is the gate.
+  IF NOT public.property_is_enforceable(v_property) THEN
+    RAISE EXCEPTION 'VQ.G-EXEC SETUP FAILED — NOTHING VERIFIED: property_is_enforceable(%) is false although is_active is true. The insert guard will refuse the probe for a reason this gate has not accounted for — read the function before changing anything.', v_property;
   END IF;
 
-  INSERT INTO public.violations (plate, violation_type, property, is_confirmed, observed_at)
-  VALUES ('ZZOBSPROBE', 'No Permit', v_property, false, v_wild)
-  RETURNING id, observed_at INTO v_id, v_stored;
+  BEGIN
+    INSERT INTO public.violations (plate, violation_type, property, is_confirmed, observed_at)
+    VALUES ('ZZOBSPROBE', 'No Permit', v_property, false, v_wild)
+    RETURNING id, observed_at INTO v_id, v_stored;
+  EXCEPTION WHEN OTHERS THEN
+    -- 🔴 NAME THE REFUSAL. A bare error here reads as "observed_at was
+    -- rejected" when in fact it is one of the other BEFORE INSERT
+    -- triggers on public.violations refusing the row for its own
+    -- reasons — which is exactly how the 2026-12-20 run was misread.
+    RAISE EXCEPTION 'VQ.G-EXEC: the probe INSERT at "%" was refused — sqlstate %, message: %. If that message does not mention observed_at, ANOTHER trigger on public.violations refused the row and the owner exemption is still UNMEASURED.', v_property, SQLSTATE, SQLERRM;
+  END;
 
   IF v_id IS NULL THEN
     RAISE EXCEPTION 'VQ.G-EXEC: the probe INSERT returned no row';
