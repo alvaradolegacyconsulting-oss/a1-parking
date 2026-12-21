@@ -33,6 +33,7 @@
 // Usage: npx tsx --env-file=.env.local scripts/verify-observed-time.ts
 
 import { createClient } from '@supabase/supabase-js'
+import { readFileSync } from 'node:fs'
 import { sessionAs } from './lib/smoke-auth'
 
 const db = createClient(
@@ -111,6 +112,84 @@ for (const sig of ['SIGINT', 'SIGTERM'] as const) {
 }
 
 async function main() {
+  // ── SOURCE — every refusal the RPCs can return has user-facing copy ──
+  // 🔴 Needs no database, so it runs before the preflight can exit. On
+  // 2026-12-21 six reachable keys had no entry in OBSERVED_ERROR_COPY
+  // (already_set, stamp_window_closed, driver_record_not_found,
+  // issuing_driver_unknown, not_the_issuing_driver, no_change) and every
+  // one of them printed the generic fallback. A driver hit
+  // issuing_driver_unknown in production and was told only that the
+  // observed time could not be saved -- true of all six, useful for
+  // none. A key with no copy is a dead end, so the COUNT is asserted
+  // rather than a sample: one unmapped key is one message nobody can act
+  // on.
+  console.log('── source: refusal copy coverage ───────────────────────────')
+  {
+    const sqlFiles = [
+      'docs/backlog/wip-20261220_violations_observed_at.sql',
+      'docs/backlog/wip-20261220_violation_observed_at_correction.sql',
+    ]
+    let sql = ''
+    for (const f of sqlFiles) {
+      try { sql += readFileSync(f, 'utf8') } catch {
+        bail(`cannot read ${f}, so refusal-copy coverage is UNMEASURED — not clean`)
+      }
+    }
+    const keys = new Set(
+      [...sql.matchAll(/jsonb_build_object\(\s*'error'\s*,\s*'([a-z_]+)'/g)].map(m => m[1])
+    )
+    if (keys.size === 0) {
+      bail('found ZERO error keys in the migration sources. The pattern no longer matches, so this gate measured nothing.')
+    }
+    let copySrc: string
+    try { copySrc = readFileSync('app/lib/observed-time.ts', 'utf8') } catch {
+      bail('cannot read app/lib/observed-time.ts — refusal-copy coverage is UNMEASURED')
+    }
+    const after = copySrc.split('OBSERVED_ERROR_COPY')[1] ?? ''
+    if (!after) bail('OBSERVED_ERROR_COPY not found in app/lib/observed-time.ts')
+    const mapped = new Set([...after.matchAll(/^ {2}([a-z_]+):/gm)].map(m => m[1]))
+    const missing = [...keys].filter(k => !mapped.has(k)).sort()
+    chk(`all ${keys.size} RPC refusal keys have user-facing copy`,
+        missing.length === 0,
+        missing.length ? `🔴 no copy for: ${missing.join(', ')} — each prints the generic fallback` : `${mapped.size} mapped`)
+  }
+
+  // ── SOURCE — the operator lists show observed time on EVERY card ──
+  // 🔴 Jose 2026-12-21: the manager's Violations list showed the recorded
+  // DATE alone, and the dashboard widget showed an observed line only
+  // when the two timestamps differed by a minute or more. On the
+  // ordinary same-breath violation that renders nothing, so a manager
+  // cannot tell a captured stamp from one that silently failed -- which
+  // is the exact state the issuing-driver bug produced that morning.
+  //
+  // Scoped to the three surfaces the rulings name. The driver's own list
+  // was added 2026-12-21 on Jose's decision: it is the only place a
+  // driver can check that their own stamp landed, and while the collapse
+  // was in place a silent failure looked identical to a success.
+  // resident / history still use the compact collapse deliberately;
+  // widening this gate to them would assert a decision Jose has not made.
+  console.log('── source: operator lists render observed unconditionally ───')
+  for (const f of ['app/manager/page.tsx', 'app/company_admin/page.tsx', 'app/driver/page.tsx']) {
+    let src: string
+    try { src = readFileSync(f, 'utf8') } catch {
+      bail(`cannot read ${f}, so the list-card rendering is UNMEASURED — not clean`)
+      continue
+    }
+    // Strip // and /* */ comments, keeping newlines, so a comment that
+    // names the helper cannot satisfy or break the assertion.
+    const code = src
+      .replace(/\/\*[\s\S]*?\*\//g, m => m.replace(/[^\n]/g, ' '))
+      .replace(/\/\/[^\n]*/g, '')
+    const gated = [...code.matchAll(/hasDistinctObservedTime/g)].length
+    chk(`${f}: no card gates the observed line on the two times differing`,
+        gated === 0,
+        gated === 0 ? 'none' : `🔴 ${gated} call(s) left — those cards render nothing on a same-breath violation`)
+    const renders = [...code.matchAll(/observedRecordedFull|Observed not captured/g)].length
+    chk(`${f}: renders the observed/recorded line`,
+        renders > 0,
+        `${renders} render site(s)`)
+  }
+
   // ── PREFLIGHT ─────────────────────────────────────────────────────
   console.log('── preflight ───────────────────────────────────────────────')
 

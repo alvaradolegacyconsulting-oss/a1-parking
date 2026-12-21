@@ -82,7 +82,10 @@
     "verify:claimlink": "tsx scripts/verify-claim-link-gate.ts",
     "verify:readcap": "tsx scripts/verify-read-cap.ts",
     "verify:plateverdict": "tsx scripts/verify-plate-verdict.ts",
-    "verify:observedtime": "tsx --env-file=.env.local scripts/verify-observed-time.ts"
+    "verify:observedtime": "tsx --env-file=.env.local scripts/verify-observed-time.ts",
+    "verify:photosources": "tsx scripts/verify-photo-visibility-sources.ts",
+    "verify:photoaddhide": "tsx --env-file=.env.local scripts/verify-photo-add-hide.ts",
+    "uat": "tsx --env-file=.env.local scripts/uat.ts"
   },
   "dependencies": {
     "@react-email/components": "^1.0.12",
