@@ -46,6 +46,8 @@ import { escapeIlikeValue } from '../lib/supabase-query-escape'
 import { classifyResidentsRead } from '../lib/residents-read-state'
 import { pageAll } from '../lib/paged-read'
 import { formatTimestamp, formatDate, formatTime, formatDateTimeShort, hasDistinctObservedTime, observedRecordedFull } from '../lib/format-time'
+import ViolationPhotoGrid from '../components/ViolationPhotoGrid'
+import { VIOLATION_PHOTO_SELECT, VIOLATION_VIDEO_SELECT, type PhotoRow, isPhotoVisible, addedLaterLabel } from '../lib/violation-photos'
 import { buildBulkApproveSummary } from '../lib/bulk-approve-summary'
 import {
   callSyncOnAdd,
@@ -1836,7 +1838,7 @@ export default function ManagerPortal() {
     // destructured + logged so a grant/RLS denial doesn't render as
     // "no violations" identically to the legitimate zero-rows case.
     const { data, error } = await supabase.from('violations')
-      .select('*, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
+      .select(`*, ${VIOLATION_PHOTO_SELECT}, ${VIOLATION_VIDEO_SELECT}`)
       .eq('is_confirmed', true)
       .ilike('property', property)
       .is('voided_at', null)
@@ -1852,11 +1854,15 @@ export default function ManagerPortal() {
     const flattened = (data || []).map(v => {
       const activeVideos = ((v.video_rows as { id: number; video_url: string; removed_at: string | null }[] | null) || [])
         .filter(vid => !vid.removed_at)
+      // ONE filtered pass: `photos` (the string[] shape every render
+      // already expects) and `photo_meta` (the rows, for the
+      // "Added later by" marker) must never disagree about which
+      // photos are visible.
+      const visiblePhotos = ((v.photo_rows as PhotoRow[] | null) || []).filter(isPhotoVisible)
       return {
         ...v,
-        photos: ((v.photo_rows as { id: number; photo_url: string; removed_at: string | null }[] | null) || [])
-          .filter(p => !p.removed_at)
-          .map(p => p.photo_url),
+        photos: visiblePhotos.map(p => p.photo_url),
+        photo_meta: visiblePhotos,
         video_url: activeVideos[0]?.video_url ?? null,
       }
     })
@@ -5824,18 +5830,7 @@ export default function ManagerPortal() {
                   {(v.vehicle_color || v.vehicle_make || v.vehicle_model) && (
                     <p style={{ color:'#555', fontSize:'11px', margin:'8px 0 0' }}>🚗 {[v.vehicle_color, v.vehicle_make, v.vehicle_model].filter(Boolean).join(' ')}</p>
                   )}
-                  {v.photos && v.photos.length > 0 && (
-                    <div style={{ marginTop:'8px' }}>
-                      <p style={{ color:'#555', fontSize:'10px', textTransform:'uppercase', margin:'0 0 6px' }}>Photos</p>
-                      <div style={{ display:'grid', gridTemplateColumns:'repeat(3,1fr)', gap:'6px' }}>
-                        {v.photos.map((url: string, pi: number) => (
-                          <a key={pi} href={url} target="_blank" rel="noopener noreferrer">
-                            <img src={url} alt={`Photo ${pi+1}`} style={{ width:'100%', aspectRatio:'4/3', objectFit:'cover', borderRadius:'6px', border:'1px solid #2a2f3d' }} />
-                          </a>
-                        ))}
-                      </div>
-                    </div>
-                  )}
+                  <ViolationPhotoGrid photos={v.photos ?? []} meta={v.photo_meta} label="Photos" />
                   {v.video_url && (
                     <button onClick={() => window.open(v.video_url, '_blank')}
                       style={{ width:'100%', padding:'7px', background:'#0f1620', color:'#C9A227', border:'1px solid #C9A227', borderRadius:'6px', cursor:'pointer', fontSize:'12px', fontWeight:'bold', fontFamily:'Arial', marginTop:'8px' }}>

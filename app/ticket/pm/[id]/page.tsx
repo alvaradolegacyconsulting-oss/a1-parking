@@ -2,6 +2,7 @@ import { createSupabaseServerClient } from '../../../lib/server-auth'
 import { redirect } from 'next/navigation'
 import { displayTowReason } from '../../../lib/tow-reasons'
 import { formatTimestamp, formatDateTimeShort } from '../../../lib/format-time'
+import { addedLaterLabel } from '../../../lib/violation-photos'
 import { formatTicketNumber } from '../../../lib/format-ticket-number'
 
 // Property-manager authenticated tow-ticket view (price-stripped, storage kept).
@@ -81,6 +82,16 @@ interface PmViolation {
 interface Photo {
   id: number
   photo_url: string
+  // Provenance, projected by get_pm_ticket_summary from 2026-12-20.
+  // Optional so this page renders correctly both before and after
+  // wip-20261220_ticket_rpcs_observed_and_photo_provenance.sql applies.
+  //
+  // 🔴 The RPC also filters hidden_at from that migration onward. Until
+  // it does, a photo a company admin hid is still listed here — which is
+  // why that file is part of the same commit as this one.
+  added_after_submit?: boolean | null
+  added_by_name?: string | null
+  added_at?: string | null
 }
 
 type RpcResult =
@@ -240,9 +251,15 @@ function PmTicketView({ violation: v, photos }: { violation: PmViolation; photos
           <div style={{ marginTop: 20 }}>
             <div style={shTitleStyle}>Evidence Photos</div>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8, marginTop: 8 }}>
-              {photos.map((p) => (
-                <img key={p.id} src={p.photo_url} alt="" style={{ width: '100%', borderRadius: 4, border: '1px solid #ddd' }} />
-              ))}
+              {photos.map((p) => {
+                const added = addedLaterLabel({ id: p.id, photo_url: p.photo_url, created_at: p.added_at, added_after_submit: p.added_after_submit, added_by_name: p.added_by_name })
+                return (
+                  <div key={p.id}>
+                    <img src={p.photo_url} alt="" style={{ width: '100%', borderRadius: 4, border: '1px solid #ddd' }} />
+                    {added ? <div style={{ fontSize: 10, color: '#666', marginTop: 2 }}>{added}</div> : null}
+                  </div>
+                )
+              })}
             </div>
           </div>
         ) : null}

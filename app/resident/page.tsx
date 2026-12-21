@@ -21,6 +21,7 @@ import { getPlateLimitStatus, parseLimitTriggerError, PlateLimitStatus } from '.
 import { eligibleAgainAt } from '../lib/visitor-pass-cap'
 import { guestAuthDisplayStatus } from '../lib/guest-auth'
 import { formatTimestamp, formatDate, formatDateTimeShort, hasDistinctObservedTime } from '../lib/format-time'
+import { VIOLATION_PHOTO_SELECT, VIOLATION_VIDEO_SELECT, type PhotoRow, isPhotoVisible, addedLaterLabel } from '../lib/violation-photos'
 import HouseRulesRenderer from '../components/HouseRulesRenderer'
 // B66.5 commit 4.3: account-state gate (past_due banner + suspended/cancelled redirects).
 import { evaluatePortalGate } from '../lib/portal-account-gate'
@@ -657,7 +658,7 @@ export default function ResidentPortal() {
     // / admin / driver lists keep voided rows visible+marked for
     // forensic clarity; resident view hides them entirely.
     const { data } = await supabase.from('violations')
-      .select('*, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
+      .select(`*, ${VIOLATION_PHOTO_SELECT}, ${VIOLATION_VIDEO_SELECT}`)
       .eq('is_confirmed', true)
       .is('voided_at', null)
       .in('plate', plates)
@@ -668,11 +669,15 @@ export default function ResidentPortal() {
     const flattened = (data || []).map(v => {
       const activeVideos = ((v.video_rows as { id: number; video_url: string; removed_at: string | null }[] | null) || [])
         .filter(vid => !vid.removed_at)
+      // ONE filtered pass: `photos` (the string[] shape every render
+      // already expects) and `photo_meta` (the rows, for the
+      // "Added later by" marker) must never disagree about which
+      // photos are visible.
+      const visiblePhotos = ((v.photo_rows as PhotoRow[] | null) || []).filter(isPhotoVisible)
       return {
         ...v,
-        photos: ((v.photo_rows as { id: number; photo_url: string; removed_at: string | null }[] | null) || [])
-          .filter(p => !p.removed_at)
-          .map(p => p.photo_url),
+        photos: visiblePhotos.map(p => p.photo_url),
+        photo_meta: visiblePhotos,
         video_url: activeVideos[0]?.video_url ?? null,
       }
     })
@@ -1925,14 +1930,26 @@ export default function ResidentPortal() {
                     🔍 Search FindMyTowedCar.org
                   </a>
                   {v.photos && v.photos.length > 0 && (
-                    <div style={{ display:'flex', gap:'6px', marginBottom:'10px' }}>
+                    <div style={{ display:'flex', gap:'6px', marginBottom:'10px', flexWrap:'wrap', alignItems:'flex-start' }}>
                       {/* B41 (2026-05-19): cap removed. Don't-hide-information principle —
                           residents may need every angle of evidence to decide whether to dispute. */}
-                      {v.photos.map((url: string, pi: number) => (
-                        <a key={pi} href={url} target="_blank" rel="noopener noreferrer">
-                          <img src={url} alt="" style={{ width:'56px', height:'56px', objectFit:'cover', borderRadius:'5px', border:'1px solid #2a2f3d' }} />
-                        </a>
-                      ))}
+                      {/* The thumbnail STRIP is kept rather than swapped for
+                          ViolationPhotoGrid: B41 removed the cap here so a
+                          resident can see every angle, and a 3-column grid of
+                          full-width tiles would push the rest of the card off a
+                          phone. The "Added later" marker is rendered under the
+                          thumbnail it belongs to, same text, same source. */}
+                      {v.photos.map((url: string, pi: number) => {
+                        const added = addedLaterLabel((v.photo_meta ?? [])[pi] ?? { id: pi, photo_url: url })
+                        return (
+                          <div key={pi} style={{ maxWidth:'72px' }}>
+                            <a href={url} target="_blank" rel="noopener noreferrer">
+                              <img src={url} alt="" style={{ width:'56px', height:'56px', objectFit:'cover', borderRadius:'5px', border:'1px solid #2a2f3d' }} />
+                            </a>
+                            {added && <p style={{ color:'#888', fontSize:'8px', lineHeight:1.2, margin:'2px 0 0' }}>{added}</p>}
+                          </div>
+                        )
+                      })}
                     </div>
                   )}
                   {v.video_url && (

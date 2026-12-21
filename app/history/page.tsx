@@ -5,6 +5,8 @@ import { getCompanyContext, hasFeature } from '../lib/tier'
 import { FEATURE_FLAGS } from '../lib/feature-flags'
 import { displayTowReason } from '../lib/tow-reasons'
 import { formatDateTimeShort, hasDistinctObservedTime } from '../lib/format-time'
+import ViolationPhotoGrid from '../components/ViolationPhotoGrid'
+import { VIOLATION_PHOTO_SELECT, VIOLATION_VIDEO_SELECT, type PhotoRow, isPhotoVisible, addedLaterLabel } from '../lib/violation-photos'
 
 export default function History() {
   const [violations, setViolations] = useState<any[]>([])
@@ -43,7 +45,7 @@ export default function History() {
 
     const { data, error } = await supabase
       .from('violations')
-      .select('*, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
+      .select(`*, ${VIOLATION_PHOTO_SELECT}, ${VIOLATION_VIDEO_SELECT}`)
       .eq('is_confirmed', true)
       .gte('created_at', startDate.toISOString())
       .order('created_at', { ascending: false })
@@ -55,11 +57,15 @@ export default function History() {
     const flattened = (data || []).map(v => {
       const activeVideos = ((v.video_rows as { id: number; video_url: string; removed_at: string | null }[] | null) || [])
         .filter(vid => !vid.removed_at)
+      // ONE filtered pass: `photos` (the string[] shape every render
+      // already expects) and `photo_meta` (the rows, for the
+      // "Added later by" marker) must never disagree about which
+      // photos are visible.
+      const visiblePhotos = ((v.photo_rows as PhotoRow[] | null) || []).filter(isPhotoVisible)
       return {
         ...v,
-        photos: ((v.photo_rows as { id: number; photo_url: string; removed_at: string | null }[] | null) || [])
-          .filter(p => !p.removed_at)
-          .map(p => p.photo_url),
+        photos: visiblePhotos.map(p => p.photo_url),
+        photo_meta: visiblePhotos,
         video_url: activeVideos[0]?.video_url ?? null,
       }
     })
@@ -252,22 +258,13 @@ export default function History() {
                   <p style={{ color:'#555', fontSize:'11px', margin:'0' }}>🚗 {[v.vehicle_color, v.vehicle_make, v.vehicle_model].filter(Boolean).join(' ')}</p>
                 </div>
               )}
-              {v.photos && v.photos.length > 0 && (
-                <div style={{ gridColumn:'span 2', marginTop:'8px' }}>
-                  <p style={{ color:'#555', fontSize:'11px', margin:'0 0 6px', textTransform:'uppercase', letterSpacing:'0.06em' }}>Photos ({v.photos.length})</p>
-                  <div style={{ display:'grid', gridTemplateColumns:'repeat(3,1fr)', gap:'6px' }}>
-                    {v.photos.map((url: string, pi: number) => (
-                      <a key={pi} href={url} target="_blank" rel="noopener noreferrer">
-                        <img
-                          src={url}
-                          alt={`Violation photo ${pi+1}`}
-                          style={{ width:'100%', aspectRatio:'4/3', objectFit:'cover', borderRadius:'6px', border:'1px solid #2a2f3d', cursor:'pointer' }}
-                        />
-                      </a>
-                    ))}
-                  </div>
-                </div>
-              )}
+              <div style={{ gridColumn:'span 2', marginTop:'8px' }}>
+                <ViolationPhotoGrid
+                  photos={v.photos ?? []}
+                  meta={v.photo_meta}
+                  label={`Photos (${(v.photos ?? []).length})`}
+                />
+              </div>
               {v.video_url && (
                 <div style={{ gridColumn:'span 2', marginTop:'8px' }}>
                   <button onClick={() => window.open(v.video_url, '_blank')}

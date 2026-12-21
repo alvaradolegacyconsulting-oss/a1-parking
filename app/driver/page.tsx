@@ -13,6 +13,9 @@ import { TOW_REASONS, RESTRICTED_ON_OVERRIDE, displayTowReason, OTHER_NOTE_MIN_L
 import { uploadVideoResumable } from '../lib/video-upload'
 import { useResolvedLogo, getCachedLogoUrl, getPlatformLogoUrl } from '../lib/logo'
 import ViolationReviewScreen, { ReviewViolation } from '../components/ViolationReviewScreen'
+import ViolationPhotoGrid from '../components/ViolationPhotoGrid'
+import AddViolationPhotoButton from '../components/AddViolationPhotoButton'
+import { VIOLATION_PHOTO_SELECT, VIOLATION_VIDEO_SELECT, type PhotoRow, isPhotoVisible, addedLaterLabel, driverCanStillAddPhoto, photoErrorCopy } from '../lib/violation-photos'
 import RegenerateTicketModal, { type RegenerateSuccessPayload } from '../components/RegenerateTicketModal'
 import { getCompanyContext, getLimit } from '../lib/tier'
 import { FEATURE_FLAGS } from '../lib/feature-flags'
@@ -590,14 +593,14 @@ export default function DriverPortal() {
       // B78 Path A: SELECT widened with vehicle_* so drafts-resume-then-confirm
       // path carries the at-scene fields into ReviewViolation → ticketTarget.
       const { data } = await supabase.from('violations')
-        .select('id, plate, violation_type, property, location, notes, driver_name, created_at, observed_at, observed_at_corrected_at, vehicle_color, vehicle_make, vehicle_model, vehicle_year, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
+        .select(`id, plate, violation_type, property, location, notes, driver_name, created_at, observed_at, observed_at_corrected_at, vehicle_color, vehicle_make, vehicle_model, vehicle_year, ${VIOLATION_PHOTO_SELECT}, ${VIOLATION_VIDEO_SELECT}`)
         .eq('is_confirmed', false)
         .eq('driver_name', d.name)
         .gte('created_at', since)
         .order('created_at', { ascending: true })
       const drafts = (data || []).map(v => {
-        const activePhotos = ((v.photo_rows as { id: number; photo_url: string; removed_at: string | null }[] | null) || [])
-          .filter(p => !p.removed_at)
+        const activePhotos = ((v.photo_rows as PhotoRow[] | null) || [])
+          .filter(isPhotoVisible)
         const activeVideos = ((v.video_rows as { id: number; video_url: string; removed_at: string | null }[] | null) || [])
           .filter(vid => !vid.removed_at)
         return {
@@ -662,7 +665,7 @@ export default function DriverPortal() {
     // exists during the transition window). Filter removed photos
     // client-side and overwrite v.photos with the flat string[] shape
     // every existing reader expects.
-    let query = supabase.from('violations').select('*, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
+    let query = supabase.from('violations').select(`*, ${VIOLATION_PHOTO_SELECT}, ${VIOLATION_VIDEO_SELECT}`)
       .eq('is_confirmed', true)
       .gte('created_at', sixmo.toISOString())
       .order('created_at', { ascending: false })
@@ -676,11 +679,15 @@ export default function DriverPortal() {
     const flattened = (data || []).map(v => {
       const activeVideos = ((v.video_rows as { id: number; video_url: string; removed_at: string | null }[] | null) || [])
         .filter(vid => !vid.removed_at)
+      // ONE filtered pass: `photos` (the string[] shape every render
+      // already expects) and `photo_meta` (the rows, for the
+      // "Added later by" marker) must never disagree about which
+      // photos are visible.
+      const visiblePhotos = ((v.photo_rows as PhotoRow[] | null) || []).filter(isPhotoVisible)
       return {
         ...v,
-        photos: ((v.photo_rows as { id: number; photo_url: string; removed_at: string | null }[] | null) || [])
-          .filter(p => !p.removed_at)
-          .map(p => p.photo_url),
+        photos: visiblePhotos.map(p => p.photo_url),
+        photo_meta: visiblePhotos,
         video_url: activeVideos[0]?.video_url ?? null,
       }
     })
@@ -1762,12 +1769,12 @@ export default function DriverPortal() {
     // B78 Path A: SELECT widened with vehicle_color/make/model/year so the
     // refreshed ReviewViolation carries the at-scene fields downstream.
     const { data, error } = await supabase.from('violations')
-      .select('id, plate, violation_type, property, location, notes, video_url, driver_name, created_at, observed_at, observed_at_corrected_at, vehicle_color, vehicle_make, vehicle_model, vehicle_year, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
+      .select(`id, plate, violation_type, property, location, notes, video_url, driver_name, created_at, observed_at, observed_at_corrected_at, vehicle_color, vehicle_make, vehicle_model, vehicle_year, ${VIOLATION_PHOTO_SELECT}, ${VIOLATION_VIDEO_SELECT}`)
       .eq('id', reviewViolation.id)
       .single()
     if (error || !data) { console.error('[refetchReviewViolation] failed:', error?.message); return }
-    const activePhotos = ((data.photo_rows as { id: number; photo_url: string; removed_at: string | null }[] | null) || [])
-      .filter(p => !p.removed_at)
+    const activePhotos = ((data.photo_rows as PhotoRow[] | null) || [])
+      .filter(isPhotoVisible)
     const activeVideos = ((data.video_rows as { id: number; video_url: string; removed_at: string | null }[] | null) || [])
       .filter(v => !v.removed_at)
     setReviewViolation({
@@ -1834,14 +1841,14 @@ export default function DriverPortal() {
     if (!driver?.name) { setUnconfirmedDrafts([]); return }
     const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
     const { data } = await supabase.from('violations')
-      .select('id, plate, violation_type, property, location, notes, driver_name, created_at, observed_at, observed_at_corrected_at, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
+      .select(`id, plate, violation_type, property, location, notes, driver_name, created_at, observed_at, observed_at_corrected_at, ${VIOLATION_PHOTO_SELECT}, ${VIOLATION_VIDEO_SELECT}`)
       .eq('is_confirmed', false)
       .eq('driver_name', driver.name)
       .gte('created_at', since)
       .order('created_at', { ascending: true })
     const drafts = (data || []).map(v => {
-      const activePhotos = ((v.photo_rows as { id: number; photo_url: string; removed_at: string | null }[] | null) || [])
-        .filter(p => !p.removed_at)
+      const activePhotos = ((v.photo_rows as PhotoRow[] | null) || [])
+        .filter(isPhotoVisible)
       const activeVideos = ((v.video_rows as { id: number; video_url: string; removed_at: string | null }[] | null) || [])
         .filter(vid => !vid.removed_at)
       return {
@@ -2114,7 +2121,14 @@ export default function DriverPortal() {
       ...(viewUrl ? [``, `VIEW FULL TICKET ONLINE (with photos):`, viewUrl] : []),
     ].join('\n'))
     const photosHtml = v.photos?.length
-      ? `<div style="margin-top:20px"><p style="font-weight:bold;margin-bottom:8px">EVIDENCE PHOTOS</p><div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">${v.photos.map((u: string) => `<img src="${u}" style="width:100%;border-radius:4px;border:1px solid #ddd" onerror="this.style.display='none'">`).join('')}</div></div>`
+      ? `<div style="margin-top:20px"><p style="font-weight:bold;margin-bottom:8px">EVIDENCE PHOTOS</p><div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">${v.photos.map((u: string, pi: number) => {
+          // "Added later by X on Y" prints on the paper ticket too. A
+          // photo attached after the fact is a different kind of
+          // evidence, and the printed ticket is the copy that ends up
+          // in a file.
+          const added = addedLaterLabel((v.photo_meta ?? [])[pi] ?? { id: pi, photo_url: u })
+          return `<div><img src="${u}" style="width:100%;border-radius:4px;border:1px solid #ddd" onerror="this.style.display='none'">${added ? `<div style="font-size:9px;color:#666;margin-top:2px">${added}</div>` : ''}</div>`
+        }).join('')}</div></div>`
       : ''
     tw.document.write(`<!DOCTYPE html><html><head><title>Tow Ticket — ${v.plate}</title><style>
       *{box-sizing:border-box;margin:0;padding:0}
@@ -3747,17 +3761,27 @@ export default function DriverPortal() {
                   {v.notes && <div style={{ gridColumn: 'span 2' }}><span style={{ color: '#555', fontSize: '10px', textTransform: 'uppercase' }}>Notes</span><br /><span style={{ color: '#aaa' }}>{v.notes}</span></div>}
                 </div>
 
-                {v.photos && v.photos.length > 0 && (
-                  <div style={{ marginBottom: '10px' }}>
-                    <p style={{ color: '#555', fontSize: '10px', textTransform: 'uppercase', margin: '0 0 6px' }}>Evidence Photos</p>
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: '6px' }}>
-                      {v.photos.map((url: string, pi: number) => (
-                        <a key={pi} href={url} target="_blank" rel="noopener noreferrer">
-                          <img src={url} alt={`Photo ${pi + 1}`} style={{ width: '100%', aspectRatio: '4/3', objectFit: 'cover', borderRadius: '6px', border: '1px solid #2a2f3d' }} />
-                        </a>
-                      ))}
-                    </div>
-                  </div>
+                {/* Hidden photos are already absent from v.photos
+                    (isPhotoVisible). No `hidden` prop here: a driver
+                    never sees what a company admin hid. */}
+                <ViolationPhotoGrid photos={v.photos ?? []} meta={v.photo_meta} />
+
+                {/* Add a photo — the issuing driver, for 24 hours after
+                    the violation was RECORDED. The button only renders
+                    for a submitted, non-voided row; the RPC re-checks
+                    the window, the issuing-driver match and the property
+                    scope, so this is an affordance and not a permission.
+                    Deliberately still offered after a tow ticket. */}
+                {v.is_confirmed && !v.voided_at && (
+                  <AddViolationPhotoButton
+                    violationId={v.id}
+                    disabledReason={
+                      driverCanStillAddPhoto(v.created_at, v.voided_at as string | null)
+                        ? null
+                        : `Photos can be added for 24 hours after a violation is recorded. Ask your company admin to add this one.`
+                    }
+                    onAdded={() => void fetchViolations(driver?.assigned_properties || [])}
+                  />
                 )}
 
                 {v.video_url && (

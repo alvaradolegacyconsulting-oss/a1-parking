@@ -25,6 +25,10 @@ import { useResolvedLogo, getCachedLogoUrl, getPlatformLogoUrl } from '../lib/lo
 import { getCompanyContext, getLimit, isUnderLimit, getUpgradePrompt, hasFeature, getCachedCompanyId, getEffectivePropertyLimit, limitIsUnlimited } from '../lib/tier'
 import { formatTimestamp, formatDate, formatDateLong, formatTime, formatDateTimeShort, hasDistinctObservedTime, observedRecordedFull } from '../lib/format-time'
 import ObservedTimeCorrectionDialog from '../components/ObservedTimeCorrectionDialog'
+import ViolationPhotoGrid from '../components/ViolationPhotoGrid'
+import PhotoHideDialog from '../components/PhotoHideDialog'
+import AddViolationPhotoButton from '../components/AddViolationPhotoButton'
+import { VIOLATION_PHOTO_SELECT, VIOLATION_VIDEO_SELECT, type PhotoRow, isPhotoVisible, isPhotoHidden, addedLaterLabel, hiddenLabel, photoErrorCopy } from '../lib/violation-photos'
 import { readCompanyGateRow, unverifiedHref } from '../lib/account-state-read'
 import { propertyCapMessage } from '../lib/property-cap-message'
 
@@ -276,6 +280,10 @@ export default function CompanyAdminPortal() {
   const [correctingObserved, setCorrectingObserved] = useState<
     { id: number; recorded_at: string; observed_at: string | null } | null
   >(null)
+  // Hide / unhide a photo (Jose 2026-12-20). CA-only; the RPCs are the
+  // permission boundary.
+  const [hidingPhoto, setHidingPhoto] = useState<{ row: PhotoRow; violationId: number } | null>(null)
+
   // B71: decline-and-proceed state. Mirrors driver/page.tsx semantics.
   // B214: 'guest' added for guest_authorized plate scans (manager-vetted
   // multi-week authorizations). Same B71 override path as resident/visitor.
@@ -1078,7 +1086,7 @@ export default function CompanyAdminPortal() {
     // silent-read sweep discipline (ca658de): destructure error so a
     // grant/RLS denial doesn't silently render as "no violations found."
     const { data, error } = await supabase.from('violations')
-      .select('*, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
+      .select(`*, ${VIOLATION_PHOTO_SELECT}, ${VIOLATION_VIDEO_SELECT}`)
       .eq('is_confirmed', true)
       .in('property', propertyNames)
       .gte('created_at', sixmo.toISOString())
@@ -1093,11 +1101,18 @@ export default function CompanyAdminPortal() {
     const flattened = (data || []).map(v => {
       const activeVideos = ((v.video_rows as { id: number; video_url: string; removed_at: string | null }[] | null) || [])
         .filter(vid => !vid.removed_at)
+      // ONE filtered pass: `photos` (the string[] shape every render
+      // already expects) and `photo_meta` (the rows, for the
+      // "Added later by" marker) must never disagree about which
+      // photos are visible.
+      const visiblePhotos = ((v.photo_rows as PhotoRow[] | null) || []).filter(isPhotoVisible)
       return {
         ...v,
-        photos: ((v.photo_rows as { id: number; photo_url: string; removed_at: string | null }[] | null) || [])
-          .filter(p => !p.removed_at)
-          .map(p => p.photo_url),
+        photos: visiblePhotos.map(p => p.photo_url),
+        photo_meta: visiblePhotos,
+        // CA only: the rows a company admin hid, so the grid can show
+        // them greyed with their reason. No other reader asks for this.
+        photo_hidden: ((v.photo_rows as PhotoRow[] | null) || []).filter(isPhotoHidden),
         video_url: activeVideos[0]?.video_url ?? null,
       }
     })
@@ -3682,6 +3697,19 @@ export default function CompanyAdminPortal() {
   // and the error was discarded, so the lookup fell through to the pass
   // and was accidentally RIGHT for duplicates and wrong for single
   // rows. Both shapes now behave the same way.
+  async function unhidePhoto(row: PhotoRow, violationId: number) {
+    const res = await supabase.rpc('unhide_violation_photo', { p_photo_id: row.id })
+    const errKey = (res.data as { error?: string } | null)?.error ?? null
+    if (res.error || errKey) {
+      console.error('[unhidePhoto] refused', {
+        photo_id: row.id, violationId, data_error: errKey, rpc_error: res.error ?? null,
+      })
+      alert(photoErrorCopy(errKey))
+      return
+    }
+    fetchViolations((properties || []).map(p => p.name).filter(Boolean))
+  }
+
   async function searchPlate(plateVal?: string) {
     const val = plateVal ?? plate
     if (!val || searching) return
@@ -3942,12 +3970,12 @@ export default function CompanyAdminPortal() {
     if (!reviewViolation) return
     // B78 Path A: SELECT widened + ReviewViolation construction carries vehicle_*.
     const { data, error } = await supabase.from('violations')
-      .select('id, plate, violation_type, property, location, notes, video_url, driver_name, created_at, observed_at, observed_at_corrected_at, vehicle_color, vehicle_make, vehicle_model, vehicle_year, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
+      .select(`id, plate, violation_type, property, location, notes, video_url, driver_name, created_at, observed_at, observed_at_corrected_at, vehicle_color, vehicle_make, vehicle_model, vehicle_year, ${VIOLATION_PHOTO_SELECT}, ${VIOLATION_VIDEO_SELECT}`)
       .eq('id', reviewViolation.id)
       .single()
     if (error || !data) { console.error('[refetchReviewViolation] failed:', error?.message); return }
-    const activePhotos = ((data.photo_rows as { id: number; photo_url: string; removed_at: string | null }[] | null) || [])
-      .filter(p => !p.removed_at)
+    const activePhotos = ((data.photo_rows as PhotoRow[] | null) || [])
+      .filter(isPhotoVisible)
     const activeVideos = ((data.video_rows as { id: number; video_url: string; removed_at: string | null }[] | null) || [])
       .filter(v => !v.removed_at)
     setReviewViolation({
@@ -4051,14 +4079,14 @@ export default function CompanyAdminPortal() {
     const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
     // B78 Path A: SELECT widened + draft array carries vehicle_*.
     const { data } = await supabase.from('violations')
-      .select('id, plate, violation_type, property, location, notes, driver_name, created_at, observed_at, observed_at_corrected_at, vehicle_color, vehicle_make, vehicle_model, vehicle_year, photo_rows:violation_photos(id, photo_url, removed_at), video_rows:violation_videos(id, video_url, removed_at)')
+      .select(`id, plate, violation_type, property, location, notes, driver_name, created_at, observed_at, observed_at_corrected_at, vehicle_color, vehicle_make, vehicle_model, vehicle_year, ${VIOLATION_PHOTO_SELECT}, ${VIOLATION_VIDEO_SELECT}`)
       .eq('is_confirmed', false)
       .ilike('driver_name', role.email)
       .gte('created_at', since)
       .order('created_at', { ascending: true })
     const drafts = (data || []).map(v => {
-      const activePhotos = ((v.photo_rows as { id: number; photo_url: string; removed_at: string | null }[] | null) || [])
-        .filter(p => !p.removed_at)
+      const activePhotos = ((v.photo_rows as PhotoRow[] | null) || [])
+        .filter(isPhotoVisible)
       const activeVideos = ((v.video_rows as { id: number; video_url: string; removed_at: string | null }[] | null) || [])
         .filter(vid => !vid.removed_at)
       return {
@@ -4481,7 +4509,14 @@ export default function CompanyAdminPortal() {
       ...(viewUrl ? [``, `VIEW FULL TICKET ONLINE (with photos):`, viewUrl] : []),
     ].join('\n'))
     const photosHtml = v.photos?.length
-      ? `<div style="margin-top:20px"><p style="font-weight:bold;margin-bottom:8px">EVIDENCE PHOTOS</p><div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">${v.photos.map((u: string) => `<img src="${u}" style="width:100%;border-radius:4px;border:1px solid #ddd" onerror="this.style.display='none'">`).join('')}</div></div>`
+      ? `<div style="margin-top:20px"><p style="font-weight:bold;margin-bottom:8px">EVIDENCE PHOTOS</p><div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">${v.photos.map((u: string, pi: number) => {
+          // "Added later by X on Y" prints on the paper ticket too. A
+          // photo attached after the fact is a different kind of
+          // evidence, and the printed ticket is the copy that ends up
+          // in a file.
+          const added = addedLaterLabel((v.photo_meta ?? [])[pi] ?? { id: pi, photo_url: u })
+          return `<div><img src="${u}" style="width:100%;border-radius:4px;border:1px solid #ddd" onerror="this.style.display='none'">${added ? `<div style="font-size:9px;color:#666;margin-top:2px">${added}</div>` : ''}</div>`
+        }).join('')}</div></div>`
       : ''
     tw.document.write(`<!DOCTYPE html><html><head><title>Tow Ticket — ${v.plate}</title><style>
       *{box-sizing:border-box;margin:0;padding:0}
@@ -5782,17 +5817,25 @@ export default function CompanyAdminPortal() {
                 {(v.vehicle_color || v.vehicle_make || v.vehicle_model) && (
                   <p style={{ color:'#555', fontSize:'11px', margin:'0 0 10px' }}>🚗 {[v.vehicle_color, v.vehicle_make, v.vehicle_model].filter(Boolean).join(' ')}</p>
                 )}
-                {v.photos && v.photos.length > 0 && (
-                  <div style={{ marginBottom:'10px' }}>
-                    <p style={{ color:'#555', fontSize:'10px', textTransform:'uppercase', margin:'0 0 6px' }}>Evidence Photos</p>
-                    <div style={{ display:'grid', gridTemplateColumns:'repeat(3,1fr)', gap:'6px' }}>
-                      {v.photos.map((url: string, pi: number) => (
-                        <a key={pi} href={url} target="_blank" rel="noopener noreferrer">
-                          <img src={url} alt={`Photo ${pi + 1}`} style={{ width:'100%', aspectRatio:'4/3', objectFit:'cover', borderRadius:'6px', border:'1px solid #2a2f3d' }} />
-                        </a>
-                      ))}
-                    </div>
-                  </div>
+                {/* The ONLY surface that passes `hidden`. A company
+                    admin sees hidden photos greyed, with the reason and
+                    an Unhide button; nobody else sees them at all. */}
+                <ViolationPhotoGrid
+                  photos={v.photos ?? []}
+                  meta={v.photo_meta}
+                  hidden={v.photo_hidden}
+                  onHide={row => setHidingPhoto({ row, violationId: v.id })}
+                  onUnhide={row => void unhidePhoto(row, v.id)}
+                />
+
+                {/* A company admin can add a photo at ANY time — no
+                    window. Still refused on a voided violation, by the
+                    RPC as well as here. */}
+                {v.is_confirmed && !v.voided_at && (
+                  <AddViolationPhotoButton
+                    violationId={v.id}
+                    onAdded={() => fetchViolations((properties || []).map(p => p.name).filter(Boolean))}
+                  />
                 )}
                 {v.video_url && (
                   <button onClick={() => window.open(v.video_url, '_blank')}
@@ -10141,6 +10184,19 @@ export default function CompanyAdminPortal() {
           // removed re-renders with the updated v.photos / v.video_url state.
           // 2026-07-29 Activity scope fix: portfolio-wide refetch (see fetchViolations comment).
     fetchViolations((properties || []).map(p => p.name).filter(Boolean))
+        }}
+      />
+
+      {/* Hide a photo (Jose 2026-12-20). CA-only, reason required. */}
+      <PhotoHideDialog
+        open={hidingPhoto != null}
+        photo={hidingPhoto?.row ?? null}
+        violationId={hidingPhoto?.violationId ?? 0}
+        userEmail={role?.email || user?.email || ''}
+        onCancel={() => setHidingPhoto(null)}
+        onHidden={() => {
+          setHidingPhoto(null)
+          fetchViolations((properties || []).map(p => p.name).filter(Boolean))
         }}
       />
 
