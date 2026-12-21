@@ -49,6 +49,27 @@ WHERE polrelid = 'public.violations'::regclass
 ORDER BY command, polname;
 
 
+-- ── Grants on the table, from the authoritative catalog ─────────────
+-- 🔴 information_schema.*_privileges UNDER-REPORTS grants in this
+-- project's experience; pg_class.relacl and pg_attribute.attacl are the
+-- authoritative source. Printed here because Part B's step 1 asserts, in
+-- a comment that will outlive this session, that `authenticated` holds a
+-- TABLE-level UPDATE grant on violations and that no column-level REVOKE
+-- can narrow it. This is where that claim gets measured rather than
+-- trusted.
+SELECT
+  'table' AS level, '-' AS column_name, relacl::TEXT AS acl
+  FROM pg_class WHERE oid = 'public.violations'::regclass
+UNION ALL
+SELECT 'column', attname, coalesce(attacl::TEXT, '(none — table grant applies)')
+  FROM pg_attribute
+ WHERE attrelid = 'public.violations'::regclass
+   AND attnum > 0 AND NOT attisdropped
+   AND attname IN ('observed_at', 'corrected_at', 'violation_type',
+                   'location', 'notes', 'is_confirmed')
+ ORDER BY level DESC, column_name;
+
+
 -- ── The verdict ─────────────────────────────────────────────────────
 WITH p AS (
   SELECT polname, polcmd,
