@@ -209,9 +209,23 @@ const main = async () => {
   // is the actual regression this gate exists to catch — and it is
   // detected on day one, deployed or not.
   //
-  // Set CASCADE_BASELINE_ENFORCE=1 after the branch is deployed and the
-  // count has settled, and the raw growth becomes a hard failure too.
-  const BASELINE = 68
+  // RE-ARMED 2026-12-21, after the cascade fix was deployed in 42842e3.
+  //
+  // 🔴 RE-BASELINED 68 -> 70 AT THE SAME TIME, and the two extra rows are
+  // not a regression: they are two A1 vehicles at Alden Park that the
+  // still-deployed pre-fix cascade deactivated between the Dec 20 ruling
+  // and the Dec 21 deploy. The ruling is "going forward only, no
+  // backfill", so they stay as they are and the baseline moves to meet
+  // them. Enforcing against 68 would have failed on rows the ruling
+  // deliberately left alone, which is a gate failing on its own
+  // subject's history rather than on the code under test.
+  //
+  // Enforcement is now the DEFAULT rather than an env var someone has to
+  // remember: uat.ts spawns this gate as a child process, so a flag set
+  // only in the npm script would be absent whenever the file is run
+  // directly. CASCADE_BASELINE_ENFORCE=0 still turns it off for a
+  // deliberate re-baseline run.
+  const BASELINE = 70
   const q = await db.from('vehicles').select('id', { count: 'exact', head: true })
     .eq('is_active', false).eq('status', 'active')
   const stamped = await db.from('vehicles')
@@ -227,7 +241,7 @@ const main = async () => {
   } else {
     const n = q.count ?? -1
     const bad = stamped.data ?? []
-    const enforce = process.env.CASCADE_BASELINE_ENFORCE === '1'
+    const enforce = process.env.CASCADE_BASELINE_ENFORCE !== '0'
 
     // The real regression test, live from day one.
     chk("🔴 no row carries a deactivated_at stamp with status='active'",
@@ -237,10 +251,9 @@ const main = async () => {
         : 'the old code wrote no stamp at all, so any such row would be the new cascade misbehaving')
 
     if (n > BASELINE && !enforce) {
-      console.log(`   ⚠ ${n} rows — ${n - BASELINE} more than the 2026-12-20 baseline of ${BASELINE}.`)
-      console.log('      EXPECTED while this branch is unpushed: production still runs the pre-fix cascade,')
-      console.log('      so every resident removal adds one. Not counted as a failure. After deploy, re-baseline')
-      console.log('      and run with CASCADE_BASELINE_ENFORCE=1 to make growth fail.')
+      console.log(`   ⚠ ${n} rows — ${n - BASELINE} more than the baseline of ${BASELINE}.`)
+      console.log('      Enforcement is OFF for this run (CASCADE_BASELINE_ENFORCE=0), so growth is not')
+      console.log('      counted as a failure. Re-baseline the constant, then drop the flag to re-arm.')
       console.log("      SELECT id, property, created_at FROM vehicles WHERE is_active = false AND status = 'active' ORDER BY created_at DESC;")
     } else {
       chk(`🔴 no NEW status='active' + is_active=false rows (baseline ${BASELINE}, enforced)`, n <= BASELINE,
