@@ -15,13 +15,30 @@
 // every vehicle — and was then told they were already on file. Here
 // nothing typed can be discarded, because almost nothing is typed.
 //
-// 🔴 ONE ON-SCREEN ANSWER FOR EVERY INPUT. Records-bearing, unknown,
-// already has a login, holds a staff role — all identical. The branch
-// is server-side and visible only in the mailbox, which is the one
-// place that proves who is asking. If this page ever said "we found
+// 🔴 ONE ON-SCREEN ANSWER FOR EVERY INPUT BUT ONE. Records-bearing,
+// unknown, already has a login, holds a staff role — all identical. The
+// branch is server-side and visible only in the mailbox, which is the
+// one place that proves who is asking. If this page said "we found
 // you", it would be an enumeration oracle for any address someone
 // cared to try — and the addresses here are residents of a named
 // property, so the answer would disclose where a person lives.
+//
+// 🔴 THE EXCEPTION (2026-12-20, ruled): an address with a PENDING
+// record at this property is told its registration is waiting for the
+// office. That IS the oracle above, reopened on purpose and scoped to
+// the pending set, because a pending resident currently gets "check
+// your email" and then nothing ever arrives. Read the route's header
+// before widening it. Three rules hold this screen to the ruling:
+//
+//   • The server decides. This component renders the pending screen
+//     only when the 200 body carries status === 'pending_approval'. It
+//     never infers it from the address, the property or anything it can
+//     see — the client cannot know who is on file, and must not guess.
+//   • Everything else falls back to the identical screen, including a
+//     500, a dropped connection and a body it cannot parse. Fail-closed
+//     is also the quiet direction for a disclosure.
+//   • The copy is the server's string, not a second copy of the ruling
+//     living here to drift out of step with it.
 //
 // 🔴 AND NO EMAIL REACHES AN UNKNOWN ADDRESS, which is what stops the
 // page being a way to mail strangers. The identical answer is about
@@ -39,6 +56,9 @@ export function ClaimForm({ property, company }: { property: string; company: st
   const [email, setEmail] = useState('')
   const [captchaToken, setCaptchaToken] = useState<string | null>(null)
   const [state, setState] = useState<'idle' | 'sending' | 'sent'>('idle')
+  // The server's pending copy, or null for the identical screen. Null is
+  // the default on every path that is not an explicit pending 200.
+  const [pendingMsg, setPendingMsg] = useState<string | null>(null)
   const [error, setError] = useState('')
   const turnstileRef = useRef<TurnstileHandle>(null)
 
@@ -46,6 +66,7 @@ export function ClaimForm({ property, company }: { property: string; company: st
 
   async function submit() {
     setError('')
+    setPendingMsg(null)
     if (!email.trim()) { setError('Please enter your email address.'); return }
     if (!captchaToken) { setError('Please complete the CAPTCHA challenge below before submitting.'); return }
     setState('sending')
@@ -76,19 +97,56 @@ export function ClaimForm({ property, company }: { property: string; company: st
         setState('idle')
         return
       }
+
+      // 🔴 THE ONLY PLACE THE SCREEN CAN DIFFER. A 200 whose body says
+      // pending_approval, and nothing else. A parse failure, a missing
+      // discriminator, a different status, a non-200 — every one of
+      // them leaves pendingMsg null and lands on the identical screen.
+      if (res.ok) {
+        const j = await res.json().catch(() => ({} as { status?: string; message?: string }))
+        if (j?.status === 'pending_approval' && typeof j.message === 'string' && j.message) {
+          setPendingMsg(j.message)
+        }
+      }
     } catch {
       // Identical screen either way. See above.
     }
     setState('sent')
   }
 
+  // 🔴 THE PENDING SCREEN. Reached only when the server said so. It
+  // deliberately does NOT offer "Register here" — this person has
+  // already registered, and that link is what sent them round the loop
+  // the second time. Forgot-password stays: it is the recovery for
+  // someone who turns out to have had a login all along, and it says
+  // nothing about this property.
+  if (state === 'sent' && pendingMsg) {
+    return (
+      <Shell title="Set up your parking login" subtitle={property}>
+        <p style={{ color: GOLD, fontSize: 15, fontWeight: 700, margin: '0 0 10px' }}>
+          We have your registration.
+        </p>
+        {/* The server's string, rendered as text. The ruling's copy
+            lives on the server; this is not a second copy of it. */}
+        <p style={{ fontSize: 13, margin: '0 0 14px', lineHeight: 1.6 }}>{pendingMsg}</p>
+        <p style={{ color: '#888', fontSize: 12, margin: 0, lineHeight: 1.6 }}>
+          Nothing to do for now — your office approves new registrations, and the
+          email arrives on its own once they do.
+        </p>
+      </Shell>
+    )
+  }
+
   if (state === 'sent') {
     return (
       <Shell title="Set up your parking login" subtitle={property}>
-        {/* 🔴 THIS COPY IS THE RULING, VERBATIM. It is identical for a
-            records-bearing resident, an unknown address, a staff role
-            and someone who already has a login. Any edit that makes it
-            conditional reopens the oracle. */}
+        {/* 🔴 THIS COPY IS THE RULING, VERBATIM, AND IT IS STILL WHAT
+            EVERY OTHER INPUT GETS. Identical for a records-bearing
+            resident, an unknown address, a staff role, someone who
+            already has a login, and every failure. The ONE exception is
+            the pending screen above, which the server has to ask for by
+            name. Any further edit that makes this conditional widens the
+            oracle past the ruling. */}
         <p style={{ color: '#6cc48e', fontSize: 15, fontWeight: 700, margin: '0 0 10px' }}>Check your email.</p>
         <p style={{ fontSize: 13, margin: '0 0 14px', lineHeight: 1.6 }}>
           If your property set you up, your setup link arrives within a few minutes.

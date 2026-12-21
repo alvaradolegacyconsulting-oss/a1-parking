@@ -27,12 +27,33 @@ import { escapeIlikeValue } from '../../../lib/supabase-query-escape'
 // exists. inviteUserByEmail sends the token to the MAILBOX, so only
 // the person who controls the address proceeds.
 //
-// 🔴 THE RESPONSE IS BYTE-IDENTICAL IN EVERY CASE. Record found and
-// invited, record found but already has a login, no record at all,
-// rate-limited — all return the same body. Otherwise this form is an
-// oracle for "is this person a resident at this property", which is a
-// worse disclosure than the dead end it replaces. Every branch returns
-// SAME_ANSWER.
+// 🔴 THE RESPONSE IS BYTE-IDENTICAL IN EVERY CASE BUT ONE. Record found
+// and invited, record found but already has a login, a staff role, no
+// record at all, a failed or short read — all return the same body.
+// Otherwise this form is an oracle for "is this person a resident at
+// this property", which is a worse disclosure than the dead end it
+// replaces.
+//
+// 🔴 THE ONE EXCEPTION (2026-12-20, ruled): an address with a PENDING
+// resident record AT THIS PROPERTY is told its registration is waiting
+// for the office. This is a deliberate, scoped reopening of that oracle
+// and it should be read as one: a caller who gets that message has
+// learned the address is on file here. The ruling accepts that for the
+// pending set — today 71 rows — because a pending resident who follows
+// their QR link currently gets "check your email" and then nothing ever
+// arrives, which is a false assurance with no recovery.
+//
+// What keeps the hole the size of the ruling and no larger:
+//   • It fires ONLY where the old code returned `no_match`. No existing
+//     branch changed, so nothing that said SAME_ANSWER yesterday says
+//     anything else today.
+//   • It requires status='pending' AND the same property. A pending row
+//     at another property is not this property's business.
+//   • A staff role on the address still wins and still says nothing.
+//   • It sends NO invite and creates NO user_roles row — see below.
+//   • It still pays the response floor, so the new branch does not also
+//     become a timing oracle.
+//   • It is audited as its own outcome, so the disclosure is countable.
 //
 // 🔴 ON DEMAND ONLY. Nothing here is triggered by a load or a batch.
 // The resident asks, one address at a time.
@@ -64,11 +85,22 @@ import { escapeIlikeValue } from '../../../lib/supabase-query-escape'
 
 export const runtime = 'nodejs'
 
-/** The only body this route ever returns. */
+/** The body every branch but one returns. */
 const SAME_ANSWER = {
   ok: true,
   message:
     'Check your email. If your property set you up, your setup link arrives within a few minutes.',
+}
+
+// 🔴 THE ONE OTHER BODY. `status` is the discriminator the client
+// branches on; the copy is the ruling verbatim and lives here, on the
+// server, rather than in the client, so that the client cannot render
+// the pending screen on its own guess about who is on file.
+const PENDING_ANSWER = {
+  ok: true,
+  status: 'pending_approval' as const,
+  message:
+    "Your registration is waiting for your office's approval. You'll get an email once it's approved.",
 }
 
 // 🔴 A RESPONSE FLOOR, BECAUSE THE BRANCHES DO DIFFERENT AMOUNTS OF
@@ -84,10 +116,10 @@ const SAME_ANSWER = {
 // abandoning sends. The floor is the honest 80%; it is not a promise of
 // indistinguishability under careful measurement.
 const FLOOR_MS = 900
-const answer = async (startedAt: number) => {
+const answer = async (startedAt: number, body: object = SAME_ANSWER) => {
   const elapsed = Date.now() - startedAt
   if (elapsed < FLOOR_MS) await new Promise(r => setTimeout(r, FLOOR_MS - elapsed))
-  return NextResponse.json(SAME_ANSWER)
+  return NextResponse.json(body)
 }
 
 const ACTION = 'RESIDENT_CLAIM_INVITE'
@@ -122,6 +154,11 @@ type ClaimOutcome =
   | 'already_has_login'
   | 'staff_role'
   | 'no_match'
+  // 🔴 A PENDING RECORD IS NOT A NO-MATCH (2026-12-20). Split out of
+  // no_match so the one branch that answers differently is the one
+  // branch that can be counted, and so "how often do we disclose
+  // membership" has an answer that is a number.
+  | 'pending_approval'
   | 'residents_read_failed'
   // 🔴 A PARTIAL READ IS NOT AN ANSWER (2026-12-07). Distinct from
   // no_match on purpose: no_match says "there is no such record", and
@@ -140,6 +177,9 @@ async function done(
   outcome: ClaimOutcome,
   detail: Record<string, unknown>,
   notes?: string,
+  // The response body. Defaults to SAME_ANSWER, so a branch added later
+  // is identical unless it says otherwise on purpose.
+  body: object = SAME_ANSWER,
 ) {
   try {
     await db.from('audit_logs').insert({
@@ -153,7 +193,7 @@ async function done(
   } catch (e) {
     console.error('[register/claim] outcome audit failed:', (e as Error).message)
   }
-  return answer(startedAt)
+  return answer(startedAt, body)
 }
 
 export async function POST(req: NextRequest) {
@@ -246,7 +286,81 @@ export async function POST(req: NextRequest) {
   const match = (residents ?? []).find(r =>
     norm(r.email) === email && norm(r.property) === norm(property)
     && r.is_active === true && r.status === 'active')
-  if (!match) return done(db, t0, 'no_match', { email, property, ip: remoteIp })
+
+  // ── the ONE branch that answers differently ──────────────────────
+  //
+  // 🔴 THIS SITS INSIDE THE OLD no_match PATH ON PURPOSE. Everything
+  // above is untouched: an active record still gets the invite, a staff
+  // role still gets silence, a failed or short read still fails closed.
+  // The only calls that can reach here are the ones that used to get
+  // `no_match`, so no branch that was identical yesterday stopped being
+  // identical today.
+  //
+  // WHAT IT IS FOR. A resident whose office has not approved them yet
+  // follows the property QR link, is told "check your email", and then
+  // nothing ever arrives — there is no approval email on that path and
+  // no way for them to tell waiting from broken. 71 rows are in that
+  // state today, all of them is_active=false.
+  //
+  // 🔴 NO INVITE AND NO ROLE ROW, AND THIS RETURNS BEFORE BOTH. A
+  // pending resident is one the office has NOT approved. The invite path
+  // below writes user_roles.role='resident' and sends a setup link; doing
+  // that here would hand portal access to someone whose approval is the
+  // thing they are being told to wait for, and would make the approve
+  // button meaningless. The message is the entire change.
+  //
+  // 🔴 status='pending' ONLY, not `!is_active`. All 71 pending rows are
+  // is_active=false today, but 43 rows are status='active' with
+  // is_active=false (the resident-deactivation cascade — see
+  // docs/backlog/report-20261220_addon2_two_red_gates_and_the_68_rows.md),
+  // and a departed resident must NOT be told their registration is
+  // waiting for approval. Keying on the status is keying on the fact;
+  // keying on is_active would be keying on a correlation.
+  if (!match) {
+    const pending = (residents ?? []).find(r =>
+      norm(r.email) === email && norm(r.property) === norm(property)
+      && norm(r.status) === 'pending')
+
+    if (pending) {
+      // 🔴 A STAFF ROLE STILL WINS, AND STILL SAYS NOTHING. One address
+      // can hold a staff role beside a resident record — amandacanchol
+      // held a dead manager role next to a live resident record for two
+      // months. The active path refuses that case; so does this one,
+      // rather than confirming a property to an address that carries
+      // staff authority.
+      const { data: pendingRoles, error: pendingRoleErr } = await db
+        .from('user_roles').select('role')
+        .ilike('email', escapeIlikeValue(pending.email as string))
+
+      // 🔴 FAIL CLOSED, AND "DON'T KNOW" IS NOT "NO". A read error here
+      // means we cannot tell whether this address carries staff
+      // authority, which is not the same as knowing it does not. The
+      // generic answer is the safe direction for a disclosure, so an
+      // unreadable roles table costs this person the better message and
+      // nothing else.
+      if (pendingRoleErr) {
+        console.error('[register/claim] user_roles read failed on the pending path:', pendingRoleErr)
+        return done(db, t0, 'roles_read_failed', { email, property, ip: remoteIp, path: 'pending' })
+      }
+
+      const pendingStaff = (pendingRoles ?? []).filter(r => String(r.role) !== 'resident')
+      if (pendingStaff.length > 0) {
+        console.warn(`[register/claim] ${email} is pending at ${property} but carries a staff role — generic answer`)
+        return done(db, t0, 'staff_role', {
+          email, property: pending.property, resident_id: pending.id, ip: remoteIp,
+          staff_roles: pendingStaff.map(r => String(r.role)), path: 'pending',
+        }, `Claim: ${email} has a pending record but carries a staff role, so the generic answer was returned.`)
+      }
+
+      return done(db, t0, 'pending_approval', {
+        email, property: pending.property, unit: pending.unit ?? null,
+        resident_id: pending.id, ip: remoteIp,
+      }, `Claim: ${email} has a PENDING record at ${pending.property}${pending.unit ? ` unit ${pending.unit}` : ''}, so the waiting-for-approval message was shown. No invite sent and no role row created. 🔴 This response discloses that the address is on file at this property.`,
+        PENDING_ANSWER)
+    }
+
+    return done(db, t0, 'no_match', { email, property, ip: remoteIp })
+  }
 
   // 🔴 A STAFF ROLE ON THIS ADDRESS → SEND NOTHING. One address can
   // hold a resident record AND a staff role; amandacanchol@gmail.com

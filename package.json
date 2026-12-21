@@ -84,7 +84,8 @@
     "verify:plateverdict": "tsx scripts/verify-plate-verdict.ts",
     "verify:photosources": "tsx scripts/verify-photo-visibility-sources.ts",
     "verify:observedtime": "tsx --env-file=.env.local scripts/verify-observed-time.ts",
-    "verify:photoaddhide": "tsx --env-file=.env.local scripts/verify-photo-add-hide.ts"
+    "verify:photoaddhide": "tsx --env-file=.env.local scripts/verify-photo-add-hide.ts",
+    "verify:claimpending": "tsx scripts/verify-claim-pending.ts"
   },
   "dependencies": {
     "@react-email/components": "^1.0.12",
