@@ -293,17 +293,28 @@ function buildSnapshotFromResult(result: {
       case 'vehicle_expired':
         pushIfNew({ record_type: 'vehicle_expired', source_id: asStr(d.id), was_live_at_scan: false })
         break
-      // 🔴 PERSISTED AS 'vehicle_expired', not as itself. violation_record_
-      // snapshots.record_type carries a CHECK constraint listing ten
-      // literals (20260803_violation_snapshot.sql:102) and
-      // 'vehicle_inactive' is not one of them. Inserting it would raise
-      // check_violation and FAIL THE WHOLE VIOLATION SUBMIT — for exactly
-      // the 68 unrecognised-status rows this change exists to handle.
-      // The UI distinction is what the Dec 19 ruling asked for; widening
-      // the constraint is a DB change that ruling excluded. was_live_at_
-      // scan=false is right either way: neither is a live grant.
+      // Persisted as ITSELF since 2026-12-20. It used to be written as
+      // 'vehicle_expired' because violation_context_records.record_type
+      // carried a CHECK listing ten literals and this was not one of
+      // them — inserting it would have raised check_violation and failed
+      // the whole violation submit, for exactly the 68 unrecognised-
+      // status rows the Dec 19 fix exists to handle.
+      //
+      // 🔴 THE CONSTRAINT MUST BE WIDENED BEFORE THIS LINE DEPLOYS.
+      // Apply docs/backlog/wip-20261220_violation_context_records_
+      // vehicle_inactive.sql first. Shipping this against the ten-literal
+      // constraint breaks violation submission for any plate holding one
+      // of those rows. The ordering is called out in the morning
+      // hand-off for that reason.
+      //
+      // Rows written before that date keep 'vehicle_expired' and were
+      // deliberately NOT backfilled: the snapshot records what was on
+      // the driver's screen, and re-labelling it would make the evidence
+      // disagree with the citation.
+      //
+      // was_live_at_scan = false either way: neither is a live grant.
       case 'vehicle_inactive':
-        pushIfNew({ record_type: 'vehicle_expired', source_id: asStr(d.id), was_live_at_scan: false })
+        pushIfNew({ record_type: 'vehicle_inactive', source_id: asStr(d.id), was_live_at_scan: false })
         break
       case 'plate_under_review':
         pushIfNew({ record_type: 'plate_under_review', source_id: asStr(d.id), was_live_at_scan: true })
