@@ -376,18 +376,35 @@ const STEPS: Step[] = [
         .eq('company', COMPANY).eq('is_active', true).limit(1).maybeSingle()
       if (fac.error || !fac.data) bail(`no active storage facility on ${COMPANY}: ${fac.error?.message ?? 'none'}`)
 
+      // 🔴 PINNED, not new Date() per call. no_change compares all five
+      // stored fields INCLUDING tow_reference_towed_at, so a helper that
+      // re-evaluated the clock on every call made 8.8's "identical
+      // details" differ by milliseconds. The RPC then correctly reported
+      // a change, 8.8 went red, and it read as a product failure in the
+      // tow-reference dedup. 8.6 and 8.7 pass p_towed_at explicitly and
+      // are unaffected.
+      const towedAt = new Date().toISOString()
       const set = (args: Record<string, unknown>) =>
         caS.client.rpc('set_violation_tow_reference', {
           p_violation_id: v.id, p_facility_id: null, p_name: null, p_address: null,
-          p_phone: null, p_towed_at: new Date().toISOString(), ...args,
+          p_phone: null, p_towed_at: towedAt, ...args,
         })
 
+      // Each of these prints what came back. A refusal check that reports
+      // only pass/fail cannot tell "refused for the wrong reason" from
+      // "accepted", and both of those are failures with different fixes.
+      const noName = await set({})
       chk('8.5 Other with no name is refused',
-        errKey(await set({})) === 'facility_name_required')
+        errKey(noName) === 'facility_name_required',
+        `got ${JSON.stringify(noName.data) ?? noName.error?.message}`)
+      const future = await set({ p_name: 'Probe Yard', p_towed_at: new Date(Date.now() + 3600_000).toISOString() })
       chk('8.6 🔴 a future towed_at is refused',
-        errKey(await set({ p_name: 'Probe Yard', p_towed_at: new Date(Date.now() + 3600_000).toISOString() })) === 'towed_at_in_future')
+        errKey(future) === 'towed_at_in_future',
+        `got ${JSON.stringify(future.data) ?? future.error?.message}`)
+      const tooEarly = await set({ p_name: 'Probe Yard', p_towed_at: new Date(Date.now() - 48 * 3600_000).toISOString() })
       chk('8.7 🔴 a towed_at before the violation is refused',
-        errKey(await set({ p_name: 'Probe Yard', p_towed_at: new Date(Date.now() - 48 * 3600_000).toISOString() })) === 'towed_at_before_violation')
+        errKey(tooEarly) === 'towed_at_before_violation',
+        `got ${JSON.stringify(tooEarly.data) ?? tooEarly.error?.message}`)
 
       const good = await set({ p_facility_id: fac.data.id })
       chk('8.3 a listed facility is accepted', (good.data as { ok?: boolean } | null)?.ok === true,
@@ -401,8 +418,10 @@ const STEPS: Step[] = [
       chk('8.13 🔴 status and tow_ticket_generated are unchanged',
         stored.data?.tow_ticket_generated !== true,
         `status=${stored.data?.status} tow_ticket_generated=${stored.data?.tow_ticket_generated}`)
+      const dup = await set({ p_facility_id: fac.data.id })
       chk('8.8 the identical details again are refused',
-        errKey(await set({ p_facility_id: fac.data.id })) === 'no_change')
+        errKey(dup) === 'no_change',
+        `got ${JSON.stringify(dup.data) ?? dup.error?.message}`)
 
       // Role refusals.
       for (const role of ['manager', 'leasing_agent', 'resident'] as const) {
