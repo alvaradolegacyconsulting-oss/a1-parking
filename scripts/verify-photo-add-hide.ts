@@ -40,7 +40,20 @@ const COMPANY = 'Test-LEGACY'
 const PROPERTY = 'Test Legacy Property'
 const DRIVER = 'alvaradolegacyconsulting+drivertest@gmail.com'
 const DRIVER_NAME = 'Test DRiver 2'
+// 🔴 TWO "other drivers", because there are TWO refusal branches and
+// one account cannot reach both.
+//   NAMELESS_OTHER — drivers.name IS NULL (id 81). Exercises the
+//     blank-name guard, which exists because two NULLs compare EQUAL
+//     under IS DISTINCT FROM. Jose keeps this account nameless on
+//     purpose; do not "fix" it.
+//   NAMED_OTHER — drivers.name = 'Test Driver 3' (id 127), created
+//     2026-12-21 and assigned to the SAME property as the issuer.
+//     Property scope is checked BEFORE the issuing-driver branch, so
+//     without that assignment the RPC refuses earlier and the branch
+//     stays unmeasured -- which is the whole point of adding it.
+//     This is the case A1 actually runs: several drivers on one lot.
 const OTHER_DRIVER = 'legacy-driver@test.shieldmylot.com'
+const NAMED_OTHER_DRIVER = 'legacy-driver2@test.shieldmylot.com'
 const STAMP = Date.now().toString().slice(-6)
 const URL_A = `https://example.invalid/canary-${STAMP}-a.jpg`
 const URL_B = `https://example.invalid/canary-${STAMP}-b.jpg`
@@ -171,6 +184,7 @@ async function main() {
   // because every run exited 2 at the unapplied-schema preflight.
   const driverS = (await sessionAs(DRIVER)).client
   const otherS = (await sessionAs(OTHER_DRIVER)).client
+  const namedOtherS = (await sessionAs(NAMED_OTHER_DRIVER)).client
   const caS = (await sessionAs(CA)).client
 
   // ── 1-2. the 24-hour driver window ────────────────────────────────
@@ -212,31 +226,32 @@ async function main() {
   // ── 3. another driver ─────────────────────────────────────────────
   console.log('\n── 3. another driver ───────────────────────────────────────')
   await db.from('violations').update({ created_at: at23 }).eq('id', vFresh).select('id')
+  // 🔴 BOTH BRANCHES, ASSERTED SEPARATELY AND EXACTLY. Until 2026-12-21
+  // this was one check accepting either refusal, and because the only
+  // other driver on the tenant had a NULL name it always measured the
+  // blank-name guard while reporting "another driver cannot add" -- so
+  // the colleague branch, the one A1 actually runs, was never tested and
+  // nothing said so.
+  const addNamed = await namedOtherS.rpc('add_violation_photo', {
+    p_violation_id: vFresh, p_photo_url: URL_B,
+  })
+  chk('🔴 a NAMED colleague on the same property cannot add',
+      errKey(addNamed) === 'not_the_issuing_driver',
+      `got ${JSON.stringify(addNamed.data)} — must be not_the_issuing_driver, which means it passed property scope and was refused for not being the ISSUER`)
+
   const addOther = await otherS.rpc('add_violation_photo', {
     p_violation_id: vFresh, p_photo_url: URL_B,
   })
-  // 🔴 SAY WHICH BRANCH THIS MEASURED. Either refusal is a correct
-  // outcome -- another driver does not get to add -- but they are
-  // different branches, and this tenant can only reach one of them.
-  // OTHER_DRIVER (legacy-driver@test.shieldmylot.com) has a NULL
-  // drivers.name, so the refusal comes from the blank-name guard, which
-  // exists so two NULLs cannot compare EQUAL. The COLLEAGUE branch --
-  // a named driver refused as not_the_issuing_driver, which is the case
-  // A1 actually runs, several drivers on one property -- is NOT
-  // exercised here, and a line that just says "another driver cannot
-  // add" hides that.
-  const otherKey = errKey(addOther)
-  chk('another driver cannot add',
-      otherKey === 'not_the_issuing_driver' || otherKey === 'issuing_driver_unknown',
-      `got ${JSON.stringify(addOther.data)}`)
-  if (otherKey === 'issuing_driver_unknown') {
-    console.log('   ⚠ measured the BLANK-NAME branch, not the colleague branch.')
-    console.log('     Test-LEGACY has two drivers and one of them (id 81) has drivers.name = NULL,')
-    console.log('     so not_the_issuing_driver is UNMEASURED on this tenant. Give id 81 a name, or')
-    console.log('     land created_by_user_id, and this becomes the real check.')
-  } else {
-    console.log('   ✓ measured the COLLEAGUE branch (a named driver refused as not the issuer).')
-  }
+  chk('a driver with no recorded name cannot add',
+      errKey(addOther) === 'issuing_driver_unknown',
+      `got ${JSON.stringify(addOther.data)} — must be issuing_driver_unknown: two blank names must not compare EQUAL`)
+
+  // Neither refusal may have written anything.
+  const leaked = await db.from('violation_photos')
+    .select('id, added_by_name').eq('violation_id', vFresh).eq('photo_url', URL_B)
+  chk('neither refused driver wrote a photo row',
+      (leaked.data ?? []).length === 0,
+      leaked.error ? `🔴 could not check: ${leaked.error.message}` : `${(leaked.data ?? []).length} row(s)`)
 
   // ── 3b. every other role (2026-12-20 ruling) ──────────────────────
   // 🔴 ADDING IS THE ISSUING DRIVER (24h) AND THE COMPANY ADMIN. FULL

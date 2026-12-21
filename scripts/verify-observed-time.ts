@@ -46,7 +46,15 @@ const COMPANY = 'Test-LEGACY'
 const PROPERTY = 'Test Legacy Property'
 const DRIVER = 'alvaradolegacyconsulting+drivertest@gmail.com'
 const DRIVER_NAME = 'Test DRiver 2'
+// 🔴 TWO "other drivers", one per refusal branch — one account cannot
+// reach both. OTHER_DRIVER has drivers.name IS NULL (id 81, kept
+// nameless on purpose) and lands on the blank-name guard;
+// NAMED_OTHER_DRIVER (id 127, 'Test Driver 3', created 2026-12-21) is
+// assigned to the SAME property as the issuer, so it passes property
+// scope and reaches the issuing-driver comparison itself. Without that
+// assignment the RPC refuses earlier and the branch stays unmeasured.
 const OTHER_DRIVER = 'legacy-driver@test.shieldmylot.com'
+const NAMED_OTHER_DRIVER = 'legacy-driver2@test.shieldmylot.com'
 const PLATE = `ZZOBS${Date.now().toString().slice(-6)}`
 
 let fails = 0
@@ -243,6 +251,7 @@ async function main() {
   // below needs it too, and a second sessionAs for the same address
   // would be a second login for no reason.
   const otherSession = (await sessionAs(OTHER_DRIVER)).client
+  const namedOtherSession = (await sessionAs(NAMED_OTHER_DRIVER)).client
 
   // ── A DRAFT, WRITTEN AS THE DRIVER'S OWN ──────────────────────────
   console.log('\n── 1-3. the driver window ──────────────────────────────────')
@@ -331,20 +340,27 @@ async function main() {
     bail(`could not create the second canary (${v2.error?.message ?? 'no row'}). The issuing-driver half cannot be measured.`)
   }
   made.push(v2.data.id)
+  // 🔴 BOTH BRANCHES, ASSERTED EXACTLY. This was one check accepting
+  // either refusal, and since the only other driver on the tenant had a
+  // NULL name it always measured the blank-name guard while reporting
+  // "another driver cannot stamp" — so the colleague branch, the one A1
+  // actually runs with several drivers on a lot, was never tested.
+  const byNamedStamp = await namedOtherSession.rpc('set_violation_observed_at', {
+    p_violation_id: v2.data.id, p_observed_at: new Date(Date.now() - 3600_000).toISOString(),
+  })
+  chk('🔴 a NAMED colleague on the same property cannot stamp this draft',
+      (byNamedStamp.data as { error?: string } | null)?.error === 'not_the_issuing_driver',
+      `got ${JSON.stringify(byNamedStamp.data)} — must be not_the_issuing_driver: property scope passed and the ISSUER check refused it`)
+
   const byOtherStamp = await otherSession.rpc('set_violation_observed_at', {
     p_violation_id: v2.data.id, p_observed_at: new Date(Date.now() - 3600_000).toISOString(),
   })
-  const otherKey = (byOtherStamp.data as { error?: string } | null)?.error ?? null
-  // 🔴 EITHER refusal is correct and the gate says WHICH it got rather
-  // than accepting a vague pass: the other test driver's `drivers.name`
-  // is NULL, so it lands on the blank-name guard — which is the guard
-  // that stops two NULL names comparing EQUAL. A deployment where that
-  // driver has a name would land on not_the_issuing_driver instead.
-  chk('🔴 another driver cannot stamp this driver\'s draft',
-      otherKey === 'not_the_issuing_driver' || otherKey === 'issuing_driver_unknown',
-      `got ${otherKey ?? JSON.stringify(byOtherStamp.data)}`)
+  chk('a driver with no recorded name cannot stamp it either',
+      (byOtherStamp.data as { error?: string } | null)?.error === 'issuing_driver_unknown',
+      `got ${JSON.stringify(byOtherStamp.data)} — must be issuing_driver_unknown: two blank names must not compare EQUAL`)
+
   const v2row = await db.from('violations').select('observed_at').eq('id', v2.data.id).single()
-  chk('…and nothing was written', v2row.data?.observed_at === null,
+  chk('…and neither of them wrote anything', v2row.data?.observed_at === null,
       `stored ${JSON.stringify(v2row.data?.observed_at)}`)
 
   // ── 4d. THE STAMP WINDOW ──────────────────────────────────────────
