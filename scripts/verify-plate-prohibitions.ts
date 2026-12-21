@@ -141,6 +141,25 @@ const main = async () => {
     const r3 = await db.rpc('issue_visitor_pass', { p_plate: BAD, p_visitor_name: 'z', p_visiting_unit: UNIT, p_property: PROPERTY, p_vehicle_desc: 'x', p_duration_hours: 4 })
     chk('PATH issue_visitor_pass (service_role = /visitor route) refused', isPlateProhibitedError(r3.error), r3.error?.message ?? 'NO ERROR')
 
+    // 🔴 THE SHAPE OF THE DEFECT, NAMED (2026-12-20). The two checks
+    // above only ask "was there an error". For two months the answer was
+    // "no" for a reason worth stating precisely: the double-tap branch
+    // returned THE REVOKED PASS ITSELF — same pass_id, ok:true, original
+    // expiry — because it tested neither is_active nor expires_at, and
+    // because returning a row writes nothing, so the BEFORE INSERT
+    // prohibition trigger never ran.
+    //
+    // Asserted on the pass_id rather than on the error, so that a future
+    // regression that merely stops erroring cannot pass this line.
+    for (const [who, r] of [['resident', r2], ['service_role', r3]] as const) {
+      const returnedId = (r.data as { pass_id?: number } | null)?.pass_id ?? null
+      chk(`🔴 …and ${who} was NOT handed back the revoked pass`,
+          returnedId !== passId,
+          returnedId === passId
+            ? `returned pass_id ${returnedId} — the SAME pass the prohibition revoked, as action=${(r.data as { action?: string } | null)?.action}`
+            : `returned ${JSON.stringify(returnedId)}`)
+    }
+
     // 🔴 The service-role DIRECT INSERT — the bulk-invite path. This is
     // the one no RPC check could ever have covered.
     const r4 = await db.from('vehicles').insert({
