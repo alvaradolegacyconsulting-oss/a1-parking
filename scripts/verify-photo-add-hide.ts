@@ -133,16 +133,34 @@ async function main() {
   if (!ca.data?.email) bail(`no active company_admin on ${COMPANY}`)
   const CA = ca.data.email
 
-  const mgr = await db.from('user_roles').select('email, property')
-    .eq('company', COMPANY).eq('role', 'manager').eq('is_active', true)
-    .limit(1).maybeSingle()
-  const MANAGER = mgr.data?.email ?? null
+  // 🔴 EVERY ROLE THE RULING NAMES, AND A MISSING ONE IS A FAILURE, NOT
+  // A SKIP (2026-12-20 ruling: "a refusal check for EACH of those
+  // roles"). The first version resolved only a manager and printed
+  // "⚠ NOT measured this run" when it found none — which is a gate
+  // quietly reporting green on a role it never tested. Test-LEGACY
+  // carries all four today (21 residents, 3 managers, 1 leasing agent,
+  // 2 drivers, 2 CAs), so there is no reason to tolerate absence.
+  const actorFor = async (role: string): Promise<string> => {
+    const q = await db.from('user_roles').select('email')
+      .eq('company', COMPANY).eq('role', role).eq('is_active', true)
+      .limit(1).maybeSingle()
+    if (q.error) bail(`could not read a ${role} on ${COMPANY}: ${q.error.message}`)
+    if (!q.data?.email) {
+      bail(`no active ${role} on ${COMPANY}. The ruling requires a refusal check for this role, ` +
+           `and a gate that skips it reports green on something it never tested.`)
+    }
+    return q.data!.email as string
+  }
+  const MANAGER = await actorFor('manager')
+  const LEASING = await actorFor('leasing_agent')
+  const RESIDENT = await actorFor('resident')
 
   const prop = await db.from('properties').select('company').eq('name', PROPERTY).maybeSingle()
   if (prop.data?.company !== COMPANY) {
     bail(`"${PROPERTY}" is not on ${COMPANY}. Refusing to write a canary against an unexpected tenant.`)
   }
-  console.log(`✅ actors: driver ${DRIVER}, other ${OTHER_DRIVER}, CA ${CA}, manager ${MANAGER ?? '(none)'}`)
+  console.log(`✅ actors: driver ${DRIVER}, other ${OTHER_DRIVER}, CA ${CA}`)
+  console.log(`           manager ${MANAGER}, leasing ${LEASING}, resident ${RESIDENT}`)
 
   const driverS = await sessionAs(DRIVER)
   const otherS = await sessionAs(OTHER_DRIVER)
@@ -196,6 +214,35 @@ async function main() {
       errKey(addOther) === 'not_the_issuing_driver' || errKey(addOther) === 'issuing_driver_unknown',
       `got ${JSON.stringify(addOther.data)}`)
 
+  // ── 3b. every other role (2026-12-20 ruling) ──────────────────────
+  // 🔴 ADDING IS THE ISSUING DRIVER (24h) AND THE COMPANY ADMIN. FULL
+  // STOP. A manager, a leasing agent and a resident must each be refused
+  // by the RPC, not merely be missing a button — the add RPC is granted
+  // to `authenticated`, so any signed-in user can call it directly.
+  //
+  // All three land on role_not_authorized rather than on a scope or
+  // window check, which matters: it means they are refused on WHO THEY
+  // ARE, before the function looks at the violation at all, so no
+  // property or timing accident can turn one of them into a pass.
+  console.log('\n── 3b. manager / leasing agent / resident cannot add ───────')
+  await db.from('violations').update({ created_at: at23 }).eq('id', vFresh).select('id')
+  for (const [label, email] of [
+    ['a manager', MANAGER], ['a leasing agent', LEASING], ['a resident', RESIDENT],
+  ] as const) {
+    const sess = await sessionAs(email)
+    const r = await sess.rpc('add_violation_photo', {
+      p_violation_id: vFresh, p_photo_url: URL_B,
+    })
+    chk(`🔴 ${label} cannot add a photo`, errKey(r) === 'role_not_authorized',
+        `got ${JSON.stringify(r.data) || r.error?.message}`)
+  }
+  // And nothing they tried actually landed.
+  const afterRoles = await db.from('violation_photos')
+    .select('photo_url', { count: 'exact' }).eq('violation_id', vFresh).eq('photo_url', URL_B)
+  chk('…and none of those three wrote a row',
+      !afterRoles.error && (afterRoles.count ?? -1) === 0,
+      afterRoles.error ? afterRoles.error.message : `${afterRoles.count} row(s) with URL_B`)
+
   // ── 4. voided ─────────────────────────────────────────────────────
   console.log('\n── 4. a voided violation ───────────────────────────────────')
   const vVoid = await makeCanary(driverS, `V${STAMP}`)
@@ -240,15 +287,18 @@ async function main() {
   chk('a driver cannot hide', errKey(hideByDriver) === 'role_not_authorized',
       `got ${JSON.stringify(hideByDriver.data)}`)
 
-  if (MANAGER) {
-    const mgrS = await sessionAs(MANAGER)
-    const hideByMgr = await mgrS.rpc('hide_violation_photo', {
-      p_photo_id: photoA, p_reason: 'a manager should not be able to do this',
+  // 🔴 UNCONDITIONAL NOW. This was wrapped in `if (MANAGER)` with an
+  // "⚠ NOT measured this run" else-branch; the actor is required at
+  // setup, so the check runs or the gate bailed.
+  for (const [label, email] of [
+    ['a manager', MANAGER], ['a leasing agent', LEASING], ['a resident', RESIDENT],
+  ] as const) {
+    const sess = await sessionAs(email)
+    const r = await sess.rpc('hide_violation_photo', {
+      p_photo_id: photoA, p_reason: `${label} should not be able to do this`,
     })
-    chk('a manager cannot hide', errKey(hideByMgr) === 'role_not_authorized',
-        `got ${JSON.stringify(hideByMgr.data)}`)
-  } else {
-    console.log('   ⚠ no active manager on this tenant — the manager refusal is NOT measured this run')
+    chk(`🔴 ${label} cannot hide`, errKey(r) === 'role_not_authorized',
+        `got ${JSON.stringify(r.data) || r.error?.message}`)
   }
 
   const noReason = await caS.rpc('hide_violation_photo', { p_photo_id: photoA, p_reason: ' ' })
@@ -335,6 +385,17 @@ async function main() {
   console.log('\n── 8. unhide ───────────────────────────────────────────────')
   const unhideByDriver = await driverS.rpc('unhide_violation_photo', { p_photo_id: photoA })
   chk('a driver cannot unhide', errKey(unhideByDriver) === 'role_not_authorized')
+  // Unhide is the same authority as hide, so it gets the same per-role
+  // coverage. A gate that proves hide is CA-only and leaves unhide to
+  // one role has proved half a boundary.
+  for (const [label, email] of [
+    ['a manager', MANAGER], ['a leasing agent', LEASING], ['a resident', RESIDENT],
+  ] as const) {
+    const sess = await sessionAs(email)
+    const r = await sess.rpc('unhide_violation_photo', { p_photo_id: photoA })
+    chk(`🔴 ${label} cannot unhide`, errKey(r) === 'role_not_authorized',
+        `got ${JSON.stringify(r.data) || r.error?.message}`)
+  }
 
   const unhidden = await caS.rpc('unhide_violation_photo', { p_photo_id: photoA })
   chk('a CA can unhide', (unhidden.data as { ok?: boolean } | null)?.ok === true,
