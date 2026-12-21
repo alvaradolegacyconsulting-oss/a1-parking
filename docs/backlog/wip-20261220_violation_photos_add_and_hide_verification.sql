@@ -184,46 +184,28 @@ BEGIN
    WHERE table_name = 'violation_photos' AND action = 'VIOLATION_PHOTO_HIDDEN';
 
   IF v_hidden > v_audited THEN
-    RAISE EXCEPTION 'VQ.P5: % photos are hidden but only % have a VIOLATION_PHOTO_HIDDEN audit row. The difference was written WITHOUT the RPC — a direct PostgREST UPDATE through the row-level policies. Find them: SELECT id, violation_id, hidden_by, hidden_at FROM violation_photos WHERE hidden_at IS NOT NULL AND id NOT IN (SELECT record_id FROM audit_logs WHERE table_name = ''violation_photos'' AND action = ''VIOLATION_PHOTO_HIDDEN'');', v_hidden, v_audited;
+    RAISE EXCEPTION 'VQ.P5: % photos are hidden but only % have a VIOLATION_PHOTO_HIDDEN audit row. The difference was written WITHOUT the RPC — a direct PostgREST UPDATE through the row-level policies. Find them: SELECT id, violation_id, hidden_by, hidden_at FROM violation_photos WHERE hidden_at IS NOT NULL AND id::TEXT NOT IN (SELECT record_id FROM audit_logs WHERE table_name = ''violation_photos'' AND action = ''VIOLATION_PHOTO_HIDDEN'');', v_hidden, v_audited;
   END IF;
   RAISE NOTICE 'VQ.P5 ok — % hidden, % audited (unhidden rows keep their HIDDEN audit row, so audited >= hidden is expected)', v_hidden, v_audited;
 END $p5$;
 
 
--- ── P6 — both VIEWER readers filter BOTH removed_at AND hidden_at ───
--- A reader that filters only removed_at shows hidden photos. These two
--- are re-issued by wip-20261220_ticket_rpcs_observed_and_photo_
--- provenance.sql, which must be applied BEFORE this gate can pass.
-DO $p6$
-DECLARE
-  r RECORD;
-  v_checked INT := 0;
-BEGIN
-  FOR r IN
-    SELECT proname, regexp_replace(prosrc, '--[^\n]*', '', 'g') AS src
-      FROM pg_proc
-     WHERE pronamespace = 'public'::regnamespace
-       AND proname IN ('get_pm_ticket_summary', 'get_violation_by_view_token')
-  LOOP
-    IF position('violation_photos' IN r.src) = 0 THEN
-      RAISE EXCEPTION 'VQ.P6: % no longer reads violation_photos at all. Read it before trusting this gate — a reader that stopped reading cannot be checked for how it filters.', r.proname;
-    END IF;
-    v_checked := v_checked + 1;
-    IF position('removed_at IS NULL' IN r.src) = 0 THEN
-      RAISE EXCEPTION 'VQ.P6: % reads violation_photos without filtering removed_at', r.proname;
-    END IF;
-    IF position('hidden_at IS NULL' IN r.src) = 0 THEN
-      RAISE EXCEPTION 'VQ.P6: 🔴 % reads violation_photos but does NOT filter hidden_at. A photo a company admin hid is still being shown there. Apply wip-20261220_ticket_rpcs_observed_and_photo_provenance.sql.', r.proname;
-    END IF;
-  END LOOP;
-
-  -- 🔴 Assert the COUNT, so a function that is missing entirely cannot
-  -- pass by simply not appearing in the loop.
-  IF v_checked <> 2 THEN
-    RAISE EXCEPTION 'VQ.P6: examined % of the 2 expected viewer readers. One of get_pm_ticket_summary / get_violation_by_view_token does not exist.', v_checked;
-  END IF;
-END $p6$;
-
+-- ── P6 — MOVED OUT OF THIS FILE (2026-12-21) ────────────────────────
+-- P6 asserted that get_pm_ticket_summary and get_violation_by_view_token
+-- both filter `hidden_at IS NULL`. Neither of them does until
+-- wip-20261220_ticket_rpcs_observed_and_photo_provenance.sql (step 5) is
+-- applied -- that file is what re-issues both bodies. So this gate could
+-- never pass at step 4, and when Jose applied step 4 it failed here,
+-- which ABORTED THE PASTE: P7 and the PASS row below never ran.
+--
+-- It now lives in
+-- wip-20261220_ticket_rpcs_observed_and_photo_provenance_verification.sql
+-- as T3, where the thing it measures has actually been applied.
+--
+-- 🔴 The label P6 is deliberately left as a gap rather than renumbering
+-- P7 to P6: Jose has already run a paste that named these gates, and
+-- silently reusing the number would make two different runs disagree
+-- about which check "P6" was.
 
 -- ── P7 — regenerate_tow_ticket would COPY a hidden photo (open gap) ─
 -- Its carry-forward INSERT filters removed_at and not hidden_at, so
@@ -273,7 +255,7 @@ SELECT
         'P3_rpcs_definer_grants_roles',
         'P4_add_rules_in_body',
         'P5_direct_writes_detectable',
-        'P6_viewer_readers_filter_both',
         'P7_regenerate_copy_gap_still_open'] AS gates_verified,
+  'P6 moved to the step 5 verification (T3) — it cannot pass before step 5'::TEXT AS note,
   'behaviour is the OTHER half: npm run verify:photoaddhide'::TEXT AS see_also,
   now()                             AS verified_at;

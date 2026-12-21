@@ -122,6 +122,19 @@ export const OBSERVED_ERROR_COPY: Record<string, string> = {
   property_not_authorized_for_driver: 'That property is not in your assignment list.',
   driver_no_properties_assigned:      'Contact your company admin to be assigned to at least one property.',
   unauthenticated:                    'Your session has expired. Sign in again.',
+  // 🔴 ADDED 2026-12-21. These six keys were reachable from the RPCs and
+  // had no copy, so every one of them printed OBSERVED_ERROR_FALLBACK —
+  // a dead end that names no cause and suggests no next step. A driver
+  // hit `issuing_driver_unknown` in production and was told only that
+  // "the observed time could not be saved", which is true of all six and
+  // useful for none. Each line says what happened and who can fix it;
+  // none of them grants permission or blames the person reading it.
+  already_set:                        'The observed time for this violation has already been saved. Your company admin can correct it.',
+  stamp_window_closed:                'Too much time has passed since this violation was created for the observed time to be set here. Your company admin can correct it.',
+  driver_record_not_found:            'Your driver profile could not be found, so the observed time was not saved. Contact your company admin.',
+  issuing_driver_unknown:             'We could not confirm which driver issued this violation, so the observed time was not saved. Your company admin can correct it.',
+  not_the_issuing_driver:             'The observed time can only be set by the driver who issued this violation. Your company admin can correct it.',
+  no_change:                          'That is already the saved observed time, so there is nothing to correct.',
 }
 
 export const OBSERVED_ERROR_FALLBACK =
