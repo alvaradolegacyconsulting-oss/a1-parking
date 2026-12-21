@@ -213,7 +213,8 @@ async function main() {
   // colleague's draft, and A1 runs several drivers per property.
   console.log('\n── 4c. another driver cannot stamp this draft ──────────────')
   const v2 = await db.from('violations').insert({
-    plate: `ZZOT${Date.now().toString().slice(-6)}`, property: PROPERTY, company: COMPANY,
+    // 🔴 NO `company` COLUMN on violations — it is scoped by `property`.
+    plate: `ZZOT${Date.now().toString().slice(-6)}`, property: PROPERTY,
     violation_type: 'No permit', driver_name: DRIVER_NAME, is_confirmed: false,
   }).select('id').single()
   if (v2.error || !v2.data) {

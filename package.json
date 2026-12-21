@@ -87,7 +87,8 @@
     "verify:photoaddhide": "tsx --env-file=.env.local scripts/verify-photo-add-hide.ts",
     "verify:claimpending": "tsx scripts/verify-claim-pending.ts",
     "verify:towreference": "tsx scripts/verify-tow-reference.ts",
-    "verify:cascadestamp": "tsx scripts/verify-cascade-stamp.ts"
+    "verify:cascadestamp": "tsx scripts/verify-cascade-stamp.ts",
+    "uat": "tsx --env-file=.env.local scripts/uat.ts"
   },
   "dependencies": {
     "@react-email/components": "^1.0.12",

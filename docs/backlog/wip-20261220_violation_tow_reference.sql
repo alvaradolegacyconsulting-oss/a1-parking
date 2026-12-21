@@ -107,6 +107,7 @@ DECLARE
   v_props    TEXT[];
   v_row      public.violations;
   v_fac      public.storage_facilities;
+  v_vcompany TEXT;
   v_name     TEXT := nullif(btrim(coalesce(p_name, '')), '');
   v_address  TEXT := nullif(btrim(coalesce(p_address, '')), '');
   v_phone    TEXT := nullif(btrim(coalesce(p_phone, '')), '');
@@ -161,9 +162,30 @@ BEGIN
       RETURN jsonb_build_object('error', 'property_not_assigned');
     END IF;
   ELSIF v_role = 'company_admin' THEN
-    IF v_company IS NULL OR lower(btrim(v_company)) <> lower(btrim(coalesce(v_row.company, ''))) THEN
+    -- 🔴 `violations` HAS NO company COLUMN. It is scoped by `property`,
+    -- and the company is reached through `properties`. The first version
+    -- of this file compared against `v_row.company`, which does not
+    -- exist — PL/pgSQL would have raised "record has no field company"
+    -- on the CA branch and on the facility check below, i.e. the feature
+    -- would have failed for the role that uses it most. Caught by the
+    -- UAT runner writing a canary, not by any source gate.
+    IF NOT EXISTS (
+      SELECT 1 FROM public.properties
+       WHERE lower(btrim(name)) = lower(btrim(coalesce(v_row.property, '')))
+         AND lower(btrim(company)) = lower(btrim(coalesce(v_company, '')))
+    ) THEN
       RETURN jsonb_build_object('error', 'company_not_authorized');
     END IF;
+  END IF;
+
+  -- The violation's company, resolved once, for the facility check.
+  SELECT company INTO v_vcompany FROM public.properties
+   WHERE lower(btrim(name)) = lower(btrim(coalesce(v_row.property, '')))
+   ORDER BY id LIMIT 1;
+  IF v_vcompany IS NULL THEN
+    -- 🔴 NOT "no company", which would let any facility through. The
+    -- property could not be resolved, and don't-know is not yes.
+    RETURN jsonb_build_object('error', 'property_not_resolvable');
   END IF;
 
   -- ── the facility ────────────────────────────────────────────────
@@ -173,7 +195,7 @@ BEGIN
       RETURN jsonb_build_object('error', 'facility_not_found');
     END IF;
     -- A facility from another company is not this company's to name.
-    IF lower(btrim(coalesce(v_fac.company, ''))) <> lower(btrim(coalesce(v_row.company, ''))) THEN
+    IF lower(btrim(coalesce(v_fac.company, ''))) <> lower(btrim(v_vcompany)) THEN
       RETURN jsonb_build_object('error', 'facility_not_in_company');
     END IF;
     -- 🔴 TRIMMED. Four of eight rows end in a trailing space today.
@@ -288,7 +310,15 @@ BEGIN
     RAISE EXCEPTION 'role_not_authorized';
   END IF;
 
-  SELECT v.company INTO v_vcompany FROM public.violations v WHERE v.id = p_violation_id;
+  -- 🔴 SAME FIX AS THE SETTER: violations has no company column. Joined
+  -- through properties, and a violation whose property cannot be
+  -- resolved is refused rather than treated as companyless.
+  SELECT p.company INTO v_vcompany
+    FROM public.violations v
+    LEFT JOIN public.properties p
+      ON lower(btrim(p.name)) = lower(btrim(coalesce(v.property, '')))
+   WHERE v.id = p_violation_id
+   ORDER BY p.id LIMIT 1;
   IF v_vcompany IS NULL THEN
     RAISE EXCEPTION 'not_found';
   END IF;
