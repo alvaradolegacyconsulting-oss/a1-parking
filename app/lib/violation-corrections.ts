@@ -21,6 +21,25 @@ export const CORRECTED_MARKER = 'Corrected'
  * the reason has been corrected away from Other. Verbatim from the
  * Dec 21 ruling — do not paraphrase it per surface.
  */
+/**
+ * The two list-card markers.
+ *
+ * 🔴 THEY EXIST BECAUSE "corrected · Corrected" SHIPPED. A violation
+ * whose observed time AND details had both been corrected rendered the
+ * observed-time marker ("· corrected", there since Dec 20) immediately
+ * followed by this feature's marker ("· Corrected"), which reads as a
+ * stutter rather than as two different facts. They ARE two different
+ * facts -- observed_at_corrected_at means the time was corrected,
+ * corrected_at means a field was -- and neither may stand in for the
+ * other, so the fix is to name each one rather than drop either.
+ *
+ * CORRECTED_MARKER stays as the TICKET wording: a motorist reading a
+ * tow ticket is being told the record was corrected, not which internal
+ * column moved.
+ */
+export const TIME_CORRECTED_LABEL = 'Time corrected'
+export const DETAILS_CORRECTED_LABEL = 'Details corrected'
+
 export const ORIGINAL_OTHER_DESCRIPTION_LABEL =
   'Original description (reason corrected from Other)'
 

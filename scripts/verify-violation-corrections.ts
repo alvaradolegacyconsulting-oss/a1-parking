@@ -348,6 +348,74 @@ console.log('\n── 8. the printed tow ticket labels a stranded Other descript
   )
 }
 
+console.log('\n── 9. the four Dec-21-night UI fixes stay fixed ──')
+{
+  const PANEL = 'app/components/ViolationCorrectionPanel.tsx'
+  const MODAL = 'app/components/PostConfirmationEditModal.tsx'
+  const LISTS = ['app/company_admin/page.tsx', 'app/driver/page.tsx', 'app/manager/page.tsx']
+
+  // (1) the card reaches the panel directly, not only via Manage Media.
+  const ca = readFileSync('app/company_admin/page.tsx', 'utf8')
+  chk(
+    'the CA card has a "Correct violation" button that opens the panel',
+    ca.includes('Correct violation') && /setCorrectOnOpen\(true\)/.test(ca)
+      && /openCorrectionPanel=\{correctOnOpen\}/.test(ca),
+    ca.includes('Correct violation') ? 'present and wired to openCorrectionPanel' : 'MISSING',
+  )
+  // Reset on close, or the next Manage Media click opens the form too.
+  chk(
+    '…and the flag resets when the modal closes',
+    /setCorrectOnOpen\(false\)/.test(ca),
+    /setCorrectOnOpen\(false\)/.test(ca) ? 'reset on close' : 'NOT reset — Manage Media would open the form',
+  )
+
+  // (2) 🔴 "corrected · Corrected" must not come back. The two markers
+  // are two different facts and the list cards name each; importing the
+  // ticket-wording constant into a list is how the stutter returns.
+  for (const f of LISTS) {
+    const src = readFileSync(f, 'utf8')
+    chk(
+      `${f} names both markers instead of stuttering`,
+      !/\bCORRECTED_MARKER\b/.test(src)
+        && src.includes('TIME_CORRECTED_LABEL') && src.includes('DETAILS_CORRECTED_LABEL'),
+      /\bCORRECTED_MARKER\b/.test(src)
+        ? 'uses CORRECTED_MARKER — that is the TICKET wording and sits next to "· corrected"'
+        : 'TIME_CORRECTED_LABEL + DETAILS_CORRECTED_LABEL',
+    )
+  }
+
+  // (3) the marker is off the Recorded line, where it claimed the
+  // recorded time had changed.
+  const modal = readFileSync(MODAL, 'utf8')
+  const recorded = modal.slice(modal.indexOf('>Recorded<'), modal.indexOf('>Observed<'))
+  chk(
+    'the modal no longer marks the RECORDED time as corrected',
+    recorded.length > 0 && !/CORRECTED_MARKER|isCorrected/.test(recorded),
+    recorded.length === 0 ? 'could not locate the Recorded block — check by hand' : 'Recorded shows the time only',
+  )
+  chk(
+    '…and the panel header carries the fact instead',
+    readFileSync(PANEL, 'utf8').includes('DETAILS_CORRECTED_LABEL'),
+    'panel header names it',
+  )
+
+  // (4) a refused gate shows the message once, with no form behind it.
+  const panel = readFileSync(PANEL, 'utf8')
+  const whys = (panel.match(/\{gate\.why\}/g) ?? []).length
+  chk(
+    'a blocked violation shows the refusal exactly once',
+    whys === 1,
+    `${whys} render(s) of gate.why`,
+  )
+  chk(
+    '…and the form cannot render at all when the gate refuses',
+    /\{open && gate\.ok && \(/.test(panel),
+    /\{open && gate\.ok && \(/.test(panel)
+      ? 'the form is gated on gate.ok, not just styled as disabled'
+      : 'the form renders regardless of the gate — a CA can fill in a form that can never be submitted',
+  )
+}
+
 console.log(
   fails
     ? `\n❌ ${fails} FAILURE(S).`

@@ -4,7 +4,7 @@ import { supabase } from '../supabase'
 import { displayTowReason } from '../lib/tow-reasons'
 import { formatTimestamp } from '../lib/format-time'
 import {
-  CORRECTED_MARKER,
+  DETAILS_CORRECTED_LABEL,
   CORRECTION_REASON_MIN_LENGTH,
   CORRECTION_VALUE_MAX_LENGTH,
   CORRECTION_NOTE_MAX_LENGTH,
@@ -44,6 +44,10 @@ type Props = {
   }
   /** Called after a successful correction so the parent can refetch. */
   onCorrected: () => void
+  /** Open the form on mount — set when the CA arrived from the card's
+   *  "Correct violation" button rather than from Manage Media, where
+   *  the correction is the reason they opened the modal at all. */
+  initialOpen?: boolean
 }
 
 const label: React.CSSProperties = {
@@ -59,8 +63,8 @@ const card: React.CSSProperties = {
   padding: '12px', marginBottom: '12px',
 }
 
-export default function ViolationCorrectionPanel({ violationId, current, onCorrected }: Props) {
-  const [open, setOpen] = useState(false)
+export default function ViolationCorrectionPanel({ violationId, current, onCorrected, initialOpen }: Props) {
+  const [open, setOpen] = useState(initialOpen === true)
   const [history, setHistory] = useState<CorrectionRow[] | null>(null)
   const [historyError, setHistoryError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
@@ -164,15 +168,26 @@ export default function ViolationCorrectionPanel({ violationId, current, onCorre
 
   return (
     <div style={card}>
-      <button
-        onClick={() => setOpen(o => !o)}
-        style={{
-          background: 'none', border: 'none', color: '#C9A227', fontSize: '11px',
-          padding: 0, cursor: 'pointer', textDecoration: 'underline',
-        }}
-      >
-        {open ? 'Hide correction panel' : 'Correct this violation'}
-      </button>
+      {/* 🔴 WHEN THE GATE REFUSES, THE MESSAGE IS THE WHOLE PANEL.
+          Before this, a tow-ticketed violation rendered the refusal
+          TWICE -- once above the form and again under a greyed-out Save
+          button -- around a full set of inputs that could never be
+          submitted. Offering a form and then refusing it is worse than
+          not offering it: the CA fills it in before learning that. The
+          toggle goes too, because there is nothing left to toggle. */}
+      {!gate.ok ? (
+        <p style={{ color: '#f87171', fontSize: '11px', margin: 0 }}>{gate.why}</p>
+      ) : (
+        <button
+          onClick={() => setOpen(o => !o)}
+          style={{
+            background: 'none', border: 'none', color: '#C9A227', fontSize: '11px',
+            padding: 0, cursor: 'pointer', textDecoration: 'underline',
+          }}
+        >
+          {open ? 'Hide correction panel' : 'Correct this violation'}
+        </button>
+      )}
 
       {/* The history is shown whether or not the form is open: a CA
           looking at a corrected violation needs to see what changed
@@ -183,7 +198,7 @@ export default function ViolationCorrectionPanel({ violationId, current, onCorre
         </p>
       ) : history && history.length > 0 ? (
         <div style={{ marginTop: '8px' }}>
-          <p style={label}>{CORRECTED_MARKER} · {history.length} change{history.length === 1 ? '' : 's'}</p>
+          <p style={label}>{DETAILS_CORRECTED_LABEL} · {history.length} change{history.length === 1 ? '' : 's'}</p>
           {history.map(h => (
             <div key={h.id} style={{ borderLeft: '2px solid #2a2f3d', paddingLeft: '8px', margin: '0 0 8px' }}>
               <p style={{ color: 'white', fontSize: '11px', margin: 0 }}>
@@ -217,11 +232,8 @@ export default function ViolationCorrectionPanel({ violationId, current, onCorre
         <p style={{ color: '#555', fontSize: '10px', margin: '6px 0 0' }}>Loading history…</p>
       )}
 
-      {open && (
+      {open && gate.ok && (
         <div style={{ marginTop: '12px', display: 'grid', gap: '8px' }}>
-          {!gate.ok && (
-            <p style={{ color: '#f87171', fontSize: '11px', margin: 0 }}>{gate.why}</p>
-          )}
 
           <div>
             <p style={label}>Reason — currently {displayTowReason(current.violation_type)}</p>

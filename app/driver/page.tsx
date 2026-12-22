@@ -10,7 +10,7 @@ import { formatTicketNumber } from '../lib/format-ticket-number'
 import { formatTimestamp, formatDate, formatTime, formatDateTimeShort, observedRecordedFull } from '../lib/format-time'
 import { observedWindow, toLocalInputValue, fromLocalInputValue, checkObservedWindow, observedErrorCopy, OBSERVED_LOOKBACK_HOURS } from '../lib/observed-time'
 import { TOW_REASONS, RESTRICTED_ON_OVERRIDE, displayTowReason, OTHER_NOTE_MIN_LENGTH, type TowReasonCode } from '../lib/tow-reasons'
-import { CORRECTED_MARKER, correctionNotesLabel } from '../lib/violation-corrections'
+import { correctionNotesLabel, TIME_CORRECTED_LABEL, DETAILS_CORRECTED_LABEL } from '../lib/violation-corrections'
 import { uploadVideoResumable } from '../lib/video-upload'
 import { useResolvedLogo, getCachedLogoUrl, getPlatformLogoUrl } from '../lib/logo'
 import ViolationReviewScreen, { ReviewViolation } from '../components/ViolationReviewScreen'
@@ -3774,8 +3774,8 @@ export default function DriverPortal() {
                     {v.observed_at ? (
                       <p style={{ color: '#fbbf24', fontSize: '10px', margin: '0 0 2px' }}>
                         Observed {formatDateTimeShort(v.observed_at as string)}
-                        {v.observed_at_corrected_at ? <span style={{ color:'#888' }}> · corrected</span> : null}
-                        {v.corrected_at ? <span style={{ color:'#fbbf24' }}> · {CORRECTED_MARKER}</span> : null}
+                        {v.observed_at_corrected_at ? <span style={{ color:'#888' }}> · {TIME_CORRECTED_LABEL}</span> : null}
+                        {v.corrected_at ? <span style={{ color:'#fbbf24' }}> · {DETAILS_CORRECTED_LABEL}</span> : null}
                       </p>
                     ) : (
                       <p style={{ color: '#555', fontSize: '10px', margin: '0 0 2px' }}>Observed not captured</p>

@@ -98,7 +98,7 @@ import PastDueBanner, { type PastDueBannerProps } from '../components/PastDueBan
 import { FEATURE_FLAGS } from '../lib/feature-flags'
 import { normalizePlate } from '../lib/plate'
 import { TOW_REASONS, RESTRICTED_ON_OVERRIDE, displayTowReason, OTHER_NOTE_MIN_LENGTH, type TowReasonCode } from '../lib/tow-reasons'
-import { CORRECTED_MARKER, correctionNotesLabel } from '../lib/violation-corrections'
+import { correctionNotesLabel, TIME_CORRECTED_LABEL, DETAILS_CORRECTED_LABEL } from '../lib/violation-corrections'
 // B214 — guest_authorizations shared helpers (anti-drift; same source of
 // truth as manager portal). CA form's property dropdown sources from CA's
 // own company's active properties only (Jose lock 2026-06-20).
@@ -312,6 +312,8 @@ export default function CompanyAdminPortal() {
   const [unconfirmedDrafts, setUnconfirmedDrafts] = useState<ReviewViolation[]>([])
   // C2: post-confirmation media edit modal
   const [editMediaViolationId, setEditMediaViolationId] = useState<number | null>(null)
+  // Whether the modal should open with the correction form already open.
+  const [correctOnOpen, setCorrectOnOpen] = useState(false)
   // Phase 2a: Plan tab state — current calendar-month visitor-pass counts
   // per property. Populated by loadPlanData() when the Plan tab activates.
   /** null = the month's passes could not be read in full. {} = none yet. */
@@ -5781,8 +5783,8 @@ export default function CompanyAdminPortal() {
                       {v.observed_at ? (
                         <p style={{ color:'#fbbf24', fontSize:'10px', margin:'0 0 2px' }}>
                           Observed {formatDateTimeShort(v.observed_at as string)}
-                          {v.observed_at_corrected_at ? <span style={{ color:'#888' }}> · corrected</span> : null}
-                          {v.corrected_at ? <span style={{ color:'#fbbf24' }}> · {CORRECTED_MARKER}</span> : null}
+                          {v.observed_at_corrected_at ? <span style={{ color:'#888' }}> · {TIME_CORRECTED_LABEL}</span> : null}
+                          {v.corrected_at ? <span style={{ color:'#fbbf24' }}> · {DETAILS_CORRECTED_LABEL}</span> : null}
                         </p>
                       ) : (
                         <p style={{ color:'#555', fontSize:'10px', margin:'0 0 2px' }}>Observed not captured</p>
@@ -5812,6 +5814,24 @@ export default function CompanyAdminPortal() {
                           time before the driver submits is still logged with
                           a reason, and the driver's later stamp returns
                           `already_set`, which now has copy that says so. */}
+                      {/* Part B. The correction panel lives inside the
+                          Manage Media modal, which is where a CA looking
+                          to fix a REASON would never think to look. This
+                          opens the same modal with the form already open,
+                          beside the observed-time button because the two
+                          are the same kind of act: fixing what was
+                          recorded without voiding the violation. Hidden on
+                          voided rows, exactly like its neighbour -- the
+                          RPC refuses a voided row and an action the
+                          backend rejects should not be offered. */}
+                      {!v.voided_at && (
+                        <button
+                          onClick={() => { setCorrectOnOpen(true); setEditMediaViolationId(v.id) }}
+                          style={{ background:'transparent', border:'1px solid #2a2f3d', borderRadius:'4px', color:'#C9A227', fontSize:'9px', padding:'2px 6px', marginTop:'3px', marginLeft:'4px', cursor:'pointer' }}
+                        >
+                          Correct violation
+                        </button>
+                      )}
                       {!v.voided_at && (
                         <button
                           onClick={() => setCorrectingObserved({
@@ -10242,8 +10262,12 @@ export default function CompanyAdminPortal() {
         violationId={editMediaViolationId}
         userRole="company_admin"
         userEmail={role?.email || user?.email || ''}
+        openCorrectionPanel={correctOnOpen}
         onClose={() => {
           setEditMediaViolationId(null)
+          // Reset, or the NEXT Manage Media click would open the
+          // correction form too.
+          setCorrectOnOpen(false)
           // Refresh the violations list so a card whose only photo was just
           // removed re-renders with the updated v.photos / v.video_url state.
           // 2026-07-29 Activity scope fix: portfolio-wide refetch (see fetchViolations comment).

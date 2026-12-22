@@ -7,7 +7,6 @@ import AddViolationPhotoButton from './AddViolationPhotoButton'
 import ViolationVoidDialog from './ViolationVoidDialog'
 import { displayTowReason } from '../lib/tow-reasons'
 import ViolationCorrectionPanel from './ViolationCorrectionPanel'
-import { isCorrected, CORRECTED_MARKER } from '../lib/violation-corrections'
 import { formatTimestamp } from '../lib/format-time'
 import { VIOLATION_PHOTO_SELECT, VIOLATION_VIDEO_SELECT, type PhotoRow, isPhotoVisible, isPhotoHidden, addedLaterLabel, hiddenLabel, photoErrorCopy } from '../lib/violation-photos'
 
@@ -63,6 +62,11 @@ type Props = {
   userRole: EditableRole
   userEmail: string
   onClose: () => void
+  /** Open the correction form straight away. Set by the CA card's
+   *  "Correct violation" button, which exists because the panel was
+   *  otherwise reachable only through "Manage Media" — a CA correcting
+   *  a reason had no cause to guess it was behind a media button. */
+  openCorrectionPanel?: boolean
 }
 
 const card: React.CSSProperties = {
@@ -78,7 +82,7 @@ const fieldVal: React.CSSProperties = {
 }
 
 export default function PostConfirmationEditModal({
-  open, violationId, userRole, userEmail, onClose,
+  open, violationId, userRole, userEmail, onClose, openCorrectionPanel,
 }: Props) {
   const [loading, setLoading] = useState(true)
   const [violation, setViolation] = useState<ModalViolation | null>(null)
@@ -245,13 +249,15 @@ export default function PostConfirmationEditModal({
                   <p style={fieldVal}>{violation.driver_name || '—'}</p>
                 </div>
                 <div>
+                  {/* 🔴 NO CORRECTED MARKER HERE. It used to sit beside the
+                      RECORDED time, where it read as "the recorded time was
+                      corrected" -- a different and false claim, and one the
+                      Observed line right below makes for real. The fact that
+                      fields were corrected belongs with the fields, and the
+                      correction panel's header carries it, beside the count
+                      and the list of what actually changed. */}
                   <p style={fieldLabel}>Recorded</p>
-                  <p style={fieldVal}>
-                    {formatTimestamp(violation.created_at)}
-                    {isCorrected(violation) && (
-                      <span style={{ color: '#fbbf24', fontWeight: 'normal' }}> · {CORRECTED_MARKER}</span>
-                    )}
-                  </p>
+                  <p style={fieldVal}>{formatTimestamp(violation.created_at)}</p>
                 </div>
                 <div>
                   <p style={fieldLabel}>Observed</p>
@@ -280,6 +286,8 @@ export default function PostConfirmationEditModal({
                 carries the acting email either way (B33). */}
             {canCorrect && (
               <ViolationCorrectionPanel
+                key={violation.id}
+                initialOpen={openCorrectionPanel === true}
                 violationId={violation.id}
                 current={{
                   violation_type: violation.violation_type,
