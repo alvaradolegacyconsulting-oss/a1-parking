@@ -241,6 +241,48 @@ console.log('\n── 6. the Other rule is resolved in one place ──')
   )
 }
 
+console.log('\n── 7. the ticket surfaces read corrections_view, not corrected_at ──')
+{
+  // 🔴 FOUND BY UAT B4, NOT BY READING. Both ticket readers project an
+  // EXPLICIT key list and NEITHER includes corrected_at, so a marker
+  // written as `v.corrected_at ? …` on those pages compiles, type-checks
+  // and renders nothing — it reads undefined on every ticket, forever.
+  // That is precisely how observed_at went missing from the motorist
+  // ticket for a day. The ticket pages must use hasCorrectionsOnTicket().
+  const { execFileSync } = require('node:child_process') as typeof import('node:child_process')
+  const TICKETS = 'app/ticket'
+  let bad: string[] = []
+  try {
+    const out = execFileSync('grep', ['-rn', 'corrected_at', TICKETS,
+      '--include=*.tsx', '--include=*.ts'], { encoding: 'utf8' })
+    bad = out.split('\n').filter(Boolean)
+      // observed_at_corrected_at is a DIFFERENT column, projected by
+      // these readers since Dec 20, and a word-boundary match is what
+      // keeps this check from flagging it. A substring match here would
+      // have made the gate unpassable.
+      .filter(l => /(^|[^_a-zA-Z])corrected_at\b/.test(l.replace(/observed_at_corrected_at/g, 'OBSERVED_MARKER')))
+      // Comments explaining the absence are the point, not a violation.
+      .filter(l => !/^\S+:\d+:\s*(\/\/|\*|\/\*)/.test(l))
+  } catch { /* no matches is the good case */ }
+  chk(
+    'no ticket page reads violations.corrected_at (the readers do not project it)',
+    bad.length === 0,
+    bad.length
+      ? `${bad.slice(0, 3).join(' | ')} — use hasCorrectionsOnTicket(), which reads the key the reader DOES send`
+      : 'none — ticket markers derive from corrections_view',
+  )
+  // And the helper must actually be reached from both ticket pages,
+  // or the check above passes because nothing shows a marker at all.
+  for (const f of ['app/ticket/pm/[id]/page.tsx', 'app/ticket/view/[token]/page.tsx']) {
+    const src = readFileSync(f, 'utf8')
+    chk(
+      `${f} shows the marker via hasCorrectionsOnTicket()`,
+      /hasCorrectionsOnTicket\(v\)/.test(src) && src.includes('CORRECTED_MARKER'),
+      /hasCorrectionsOnTicket\(v\)/.test(src) ? 'called' : 'NOT called — the marker never renders on this ticket',
+    )
+  }
+}
+
 console.log(
   fails
     ? `\n❌ ${fails} FAILURE(S).`

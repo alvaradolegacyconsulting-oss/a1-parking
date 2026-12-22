@@ -167,6 +167,27 @@ export function canCorrectViolation(
  * Every surface calls this instead of picking one source and being wrong
  * half the time.
  */
+/**
+ * Does a TICKET surface show the Corrected marker?
+ *
+ * 🔴 THE TICKET READERS DO NOT PROJECT `corrected_at`. Measured
+ * 2026-12-21 against both: get_violation_by_view_token returns 22 keys
+ * under `violation` and get_pm_ticket_summary its own enumerated list,
+ * and `corrected_at` is in neither — both project an EXPLICIT key list,
+ * which is exactly how observed_at went missing from the motorist ticket
+ * for a day. Reading `v.corrected_at` on those pages is reading
+ * `undefined`: the marker compiles, renders nothing, and looks shipped.
+ *
+ * So on a ticket the marker comes from `corrections_view`, which step 4b
+ * does project. The operator LISTS are the other way round — they select
+ * columns and have corrected_at but no corrections_view — which is why
+ * this is a separate function from isCorrected() rather than one
+ * cleverly handling both.
+ */
+export function hasCorrectionsOnTicket(v: { corrections_view?: CorrectionsView | null }): boolean {
+  return (v.corrections_view?.count ?? 0) > 0
+}
+
 export function resolveOtherDescription(
   v: CorrectableRow | null | undefined,
 ): string | null {

@@ -1,5 +1,11 @@
 import { createClient } from '@supabase/supabase-js'
 import { displayTowReason } from '../../../lib/tow-reasons'
+import {
+  CORRECTED_MARKER,
+  hasCorrectionsOnTicket,
+  resolveOtherDescription,
+  type CorrectionsView,
+} from '../../../lib/violation-corrections'
 import { formatTimestamp, observedRecordedFull } from '../../../lib/format-time'
 import { addedLaterLabel } from '../../../lib/violation-photos'
 import { formatTicketNumber } from '../../../lib/format-ticket-number'
@@ -69,6 +75,16 @@ interface ViolationRow {
   // observedRecordedFull takes undefined. The page degrades to the
   // recorded time alone, which is honest but is not the observed time.
   observed_at?: string | null
+  // Part B. 🔴 ABSENT, not null, until step 4b is applied — this reader
+  // projects an EXPLICIT key list, which is exactly how observed_at went
+  // missing from the motorist ticket for a day. Optional for that reason.
+  //
+  // 🔴 AND THERE IS NO corrected_at HERE ON PURPOSE. The column exists on
+  // violations but this reader does not project it, and declaring it
+  // would let `v.corrected_at` compile on this page while always being
+  // undefined. The marker reads corrections_view instead — see
+  // hasCorrectionsOnTicket.
+  corrections_view?: CorrectionsView | null
   // B120 — server-side resolved licensing values folded into the
   // violation payload by get_violation_by_view_token. Both null if
   // the source row doesn't exist or the field is unset on it.
@@ -229,7 +245,22 @@ function TicketView({ violation: v, photos }: { violation: ViolationRow; photos:
 
         {/* Violation */}
         <Section title="Violation">
-          <Field label="Type" value={displayTowReason(v.violation_type)} />
+          {/* 🔴 THE MOTORIST IS TOLD THE RECORD WAS CORRECTED, and told
+              nothing about who corrected it or why. corrections_view
+              carries neither: the fact of a correction and the value it
+              replaced travel with the violation, while the actor and the
+              internal reason stay with the company admin. A page anyone
+              with a link can open must not name staff. */}
+          <Field
+            label="Type"
+            value={
+              displayTowReason(v.violation_type) +
+              (hasCorrectionsOnTicket(v) ? ` · ${CORRECTED_MARKER}` : '')
+            }
+          />
+          {resolveOtherDescription(v) ? (
+            <Field label="Description" value={resolveOtherDescription(v) as string} span2 />
+          ) : null}
           <Field label="Location / Space" value={v.location || '—'} />
         </Section>
 
