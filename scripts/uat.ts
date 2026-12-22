@@ -23,6 +23,11 @@
 // Signal handlers are installed because `finally` does not run on
 // SIGINT/SIGTERM.
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
+import {
+  correctionNotesLabel,
+  notesAreStrandedOtherDescription,
+  ORIGINAL_OTHER_DESCRIPTION_LABEL,
+} from '../app/lib/violation-corrections'
 import { execFileSync } from 'child_process'
 import { sessionAs } from './lib/smoke-auth'
 
@@ -908,6 +913,162 @@ const STEPS: Step[] = [
           pubRows.length > 0 && pubRows.every(c => !('corrected_by' in c) && !('reason' in c)),
           JSON.stringify(pubRows[0]))
       }
+    },
+  },
+  {
+    n: 'B5',
+    title: 'Part B — Other, corrected away, ticketed: what the printed ticket says',
+    run: async () => {
+      if (!await hasColumn('violations', 'notes_are_original_other_description')) {
+        notApplied('violations.notes_are_original_other_description does not exist',
+          'docs/backlog/wip-partb_step5_stranded_other_notes.sql')
+      }
+      const CA = await actorFor('company_admin')
+      const caS = await sessionAs(CA)
+
+      // A violation created as Other, with its description in notes --
+      // which is where the create form puts it (app/driver/page.tsx:1406).
+      const DESC = 'parked across the dumpster approach'
+      const v = await canary({ confirmed: true })
+      await db.from('violations').update({ violation_type: 'other', notes: DESC }).eq('id', v.id)
+
+      const before = await db.from('violations')
+        .select('notes_are_original_other_description').eq('id', v.id).single()
+      chk('B5.1 created as Other and never corrected: nothing is stranded',
+        before.data?.notes_are_original_other_description === false,
+        JSON.stringify(before.data))
+      chk('B5.2 …so the print shows the plain label',
+        correctionNotesLabel({ notes_are_original_other_description: false }) === 'Notes',
+        correctionNotesLabel({ notes_are_original_other_description: false }))
+
+      // ── corrected AWAY from Other ──────────────────────────────────
+      const away = await caS.client.rpc('correct_violation_fields', {
+        p_violation_id: v.id, p_violation_type: 'fire_lane',
+        p_reason: 'a standard code fits this one after all',
+      })
+      chk('B5.3 the reason is corrected away from Other', away.data?.ok === true,
+        JSON.stringify(away.data) || away.error?.message)
+
+      // 🔴 THE ROW IS READ WITH THE SAME SELECT THE PRINT PATH USES.
+      // Reading it with select('*') would prove the column is written
+      // and nothing about whether the printed ticket can SEE it -- and
+      // "the column exists but this surface never selected it" is
+      // precisely how the ticket marker was undefined on every ticket
+      // in B4. This is the select from app/company_admin/page.tsx:3996.
+      const PRINT_SELECT =
+        'id, plate, violation_type, property, location, notes, driver_name, created_at, ' +
+        'observed_at, observed_at_corrected_at, corrected_at, notes_are_original_other_description, ' +
+        'vehicle_color, vehicle_make, vehicle_model, vehicle_year'
+      const row = await db.from('violations').select(PRINT_SELECT).eq('id', v.id).single()
+      const pv = (row.data ?? {}) as Record<string, unknown>
+      chk('B5.4 🔴 the flag is set, and the print path\u2019s own select carries it',
+        pv.notes_are_original_other_description === true,
+        `${row.error?.message ?? JSON.stringify(pv.notes_are_original_other_description)}`)
+      chk('B5.5 …the original description is still in notes, unedited', pv.notes === DESC,
+        JSON.stringify(pv.notes))
+      // The label the four print sites will render, from the real row,
+      // through the function they call.
+      chk('B5.6 🔴 …and the printed ticket labels it as the ORIGINAL description',
+        correctionNotesLabel(pv as never) === ORIGINAL_OTHER_DESCRIPTION_LABEL,
+        correctionNotesLabel(pv as never))
+
+      // ── a correction that cannot strand anything must not clear it ──
+      await caS.client.rpc('correct_violation_fields', {
+        p_violation_id: v.id, p_location: 'Building A rear lot',
+        p_reason: 'the space was recorded wrong',
+      })
+      const afterLoc = await db.from('violations')
+        .select('notes_are_original_other_description').eq('id', v.id).single()
+      chk('B5.7 🔴 a LOCATION correction does not clear the flag',
+        afterLoc.data?.notes_are_original_other_description === true,
+        JSON.stringify(afterLoc.data))
+      await caS.client.rpc('correct_violation_fields', {
+        p_violation_id: v.id, p_append_note: 'the gate camera also caught it',
+        p_reason: 'adding context from the camera',
+      })
+      const afterNote = await db.from('violations')
+        .select('notes, notes_are_original_other_description').eq('id', v.id).single()
+      chk('B5.8 a NOTES append does not clear it either',
+        afterNote.data?.notes_are_original_other_description === true,
+        JSON.stringify(afterNote.data?.notes_are_original_other_description))
+      chk('B5.9 …and the original description is still the first thing in notes',
+        String(afterNote.data?.notes ?? '').startsWith(DESC),
+        JSON.stringify(afterNote.data?.notes))
+
+      // ── ticket it, which is only possible in this order ─────────────
+      const token = `uatb5${Date.now()}${'x'.repeat(32)}`.slice(0, 43)
+      await db.from('violations').update({
+        tow_ticket_generated: true, tow_ticket_generated_at: new Date().toISOString(),
+        view_token: token, view_token_expires_at: new Date(Date.now() + 7 * 86400_000).toISOString(),
+      }).eq('id', v.id)
+
+      // The motorist's ticket, through the token, with no session.
+      const anon = createClient(URL, process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ?? '', { auth: { persistSession: false } })
+      const pub = await anon.rpc('get_violation_by_view_token', { p_token: token })
+      const outer = (pub.data ?? {}) as Record<string, unknown>
+      const inner = (outer.violation ?? outer) as Record<string, unknown>
+      const view = inner.corrections_view as Record<string, unknown> | undefined
+      chk('B5.10 the ticketed violation is readable by its token', !pub.error && !!inner.id,
+        pub.error?.message ?? Object.keys(inner).sort().join(', '))
+      chk('B5.11 🔴 the motorist ticket reports the notes as the original description',
+        view?.notes_is_original_other_description === true, JSON.stringify(view))
+      // 🔴 TWO DERIVATIONS OF ONE RULE, MEASURED AGAINST EACH OTHER.
+      // Step 4a derives this inside the view; step 5 stores it on the
+      // row. Same value on two surfaces is a free integrity check, and
+      // taking it is the only thing that keeps the pair from drifting.
+      chk('B5.12 🔴 …and the view agrees with the column, derivation against derivation',
+        view?.notes_is_original_other_description === pv.notes_are_original_other_description,
+        `view ${JSON.stringify(view?.notes_is_original_other_description)} vs column ${JSON.stringify(pv.notes_are_original_other_description)}`)
+      // One function, either source: the print path has the column and
+      // no view, the ticket page has the view and no column.
+      chk('B5.13 the same lib rule answers from the VIEW too',
+        notesAreStrandedOtherDescription({ corrections_view: view as never }) === true,
+        JSON.stringify(view?.notes_is_original_other_description))
+
+      // ── corrected BACK to Other clears it ───────────────────────────
+      // Done on a second canary: this one is ticketed and therefore
+      // locked, which is itself the rule B4.0 measures.
+      const v2 = await canary({ confirmed: true })
+      await db.from('violations').update({ violation_type: 'other', notes: DESC }).eq('id', v2.id)
+      await caS.client.rpc('correct_violation_fields', {
+        p_violation_id: v2.id, p_violation_type: 'fire_lane', p_reason: 'a standard code fits this one',
+      })
+      await caS.client.rpc('correct_violation_fields', {
+        p_violation_id: v2.id, p_violation_type: 'other',
+        p_other_description: 'blocking the dumpster gate',
+        p_reason: 'none of the codes fit after all',
+      })
+      const back = await db.from('violations')
+        .select('notes_are_original_other_description').eq('id', v2.id).single()
+      chk('B5.14 🔴 corrected BACK to Other clears the flag',
+        back.data?.notes_are_original_other_description === false,
+        JSON.stringify(back.data))
+      chk('B5.15 …so the print goes back to the plain label',
+        correctionNotesLabel(back.data as never) === 'Notes',
+        correctionNotesLabel(back.data as never))
+      // And away a third time: the ORIGINAL reason is the earliest
+      // old_value, not the latest, across four moves.
+      await caS.client.rpc('correct_violation_fields', {
+        p_violation_id: v2.id, p_violation_type: 'no_parking_zone',
+        p_reason: 'a standard code fits after all',
+      })
+      const third = await db.from('violations')
+        .select('notes_are_original_other_description').eq('id', v2.id).single()
+      chk('B5.16 🔴 other → fire_lane → other → no_parking_zone is stranded again',
+        third.data?.notes_are_original_other_description === true,
+        JSON.stringify(third.data))
+
+      // A violation that was NEVER Other is never labelled.
+      const v3 = await canary({ confirmed: true })
+      await db.from('violations').update({ violation_type: 'fire_lane', notes: 'a note the driver wrote' }).eq('id', v3.id)
+      await caS.client.rpc('correct_violation_fields', {
+        p_violation_id: v3.id, p_violation_type: 'no_parking_zone', p_reason: 'the reason was wrong',
+      })
+      const never = await db.from('violations')
+        .select('notes_are_original_other_description').eq('id', v3.id).single()
+      chk('B5.17 a violation never created as Other is never labelled',
+        never.data?.notes_are_original_other_description === false,
+        JSON.stringify(never.data))
     },
   },
 ]

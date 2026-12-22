@@ -108,6 +108,12 @@ export type CorrectableRow = {
   violation_type?: string | null
   notes?: string | null
   corrections_view?: CorrectionsView | null
+  // Step 5. The same fact as corrections_view's
+  // notes_is_original_other_description, on the ROW — for the surfaces
+  // that hold a violations row and have no route to the view: the
+  // PRINTED tow ticket, built client-side, and the driver who prints it
+  // at the scene and is correctly denied the correction history.
+  notes_are_original_other_description?: boolean | null
 }
 
 // ── Marker ──────────────────────────────────────────────────────────
@@ -214,7 +220,26 @@ export function resolveOtherDescription(
 export function notesAreStrandedOtherDescription(
   v: CorrectableRow | null | undefined,
 ): boolean {
+  // 🔴 TWO SOURCES, ONE RULE, AND THIS IS THE ONLY PLACE THAT KNOWS
+  // BOTH. The ticket READERS project the flag inside corrections_view
+  // (step 4a); plain violations rows carry it as a column (step 5).
+  // Which one a surface has depends on how it fetched the violation,
+  // not on what it is showing, so every surface asks this function
+  // instead of picking a source — and a surface that has neither gets
+  // false, which renders a plain "Notes" label and never a wrong claim.
   return v?.corrections_view?.notes_is_original_other_description === true
+    || v?.notes_are_original_other_description === true
+}
+
+/**
+ * The label for the notes field: the Other-description label when the
+ * text is stranded, plain "Notes" otherwise.
+ *
+ * Exists so the four print sites cannot re-derive the rule in template
+ * strings, where a gate would have to parse HTML to check them.
+ */
+export function correctionNotesLabel(v: CorrectableRow | null | undefined): string {
+  return notesAreStrandedOtherDescription(v) ? ORIGINAL_OTHER_DESCRIPTION_LABEL : 'Notes'
 }
 
 // ── Reason options for the correction picker ────────────────────────

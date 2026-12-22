@@ -283,6 +283,71 @@ console.log('\n── 7. the ticket surfaces read corrections_view, not correcte
   }
 }
 
+console.log('\n── 8. the printed tow ticket labels a stranded Other description ──')
+{
+  // 🔴 THE PRINTED TICKET IS THE ONE HANDED TO THE MOTORIST. A reason
+  // corrected away from Other leaves its description in notes, which are
+  // add-only -- unlabelled on the print it reads as a note about the
+  // CURRENT reason, which it is not. Step 5 put the flag on the row so
+  // these four client-side template strings can reach it; this asserts
+  // they do, and that none of them still hardcodes the bare label.
+  const PRINTS: Array<[string, number]> = [
+    ['app/driver/page.tsx', 2],
+    ['app/company_admin/page.tsx', 2],
+  ]
+  for (const [f, want] of PRINTS) {
+    const src = readFileSync(f, 'utf8')
+    const got = (src.match(/correctionNotesLabel\(v\)/g) ?? []).length
+    chk(
+      `${f} labels both print sites via correctionNotesLabel()`,
+      got === want,
+      `${got} call(s), expected ${want}`,
+    )
+    // 🔴 KEYED ON `${v.notes`, NOT ON THE WORD "Notes". The first
+    // version of this check matched >Notes</label> anywhere in the file
+    // and flagged six innocent sites: four property authorization_notes
+    // forms and the two violation CREATE textareas, which edit a draft
+    // where nothing can be stranded yet. Relaxing a validator globally
+    // to let a legitimate case through is how a gate stops gating, so
+    // this narrows to the boundary that actually matters instead -- the
+    // print builders are the only places that render a VIOLATION ROW's
+    // notes as `${v.notes`, and every one of them must label.
+    const lines = src.split('\n')
+    const unlabelled = lines
+      .map((l, i) => [l, i + 1] as const)
+      .filter(([l]) => l.includes('${v.notes'))
+      .filter(([l]) => !l.includes('correctionNotesLabel(v)'))
+      .map(([, n]) => `${f}:${n}`)
+    chk(
+      `${f} renders no violation row's notes without the label`,
+      unlabelled.length === 0,
+      unlabelled.length ? `unlabelled at ${unlabelled.join(', ')}` : 'every ${v.notes} site labels',
+    )
+    // And the row must actually CARRY the flag when the print path
+    // reads it: the column rides in the same selects as corrected_at,
+    // and a print built from a row that never selected it would label
+    // nothing while every check above stayed green.
+    const selects = (src.match(/notes_are_original_other_description/g) ?? []).length
+    chk(
+      `${f} selects notes_are_original_other_description`,
+      selects > 0,
+      selects ? `${selects} occurrence(s)` : 'ABSENT — the print reads undefined and never labels',
+    )
+  }
+  chk(
+    'correctionNotesLabel is defined only in the lib',
+    (() => {
+      const { execFileSync } = require('node:child_process') as typeof import('node:child_process')
+      try {
+        const out = execFileSync('grep', ['-rln', 'export function correctionNotesLabel',
+          'app', '--include=*.ts', '--include=*.tsx'], { encoding: 'utf8' })
+        return out.split('\n').filter(Boolean).length === 1
+      } catch { return false }
+    })(),
+    `defined in ${LIB}`,
+  )
+}
+
 console.log(
   fails
     ? `\n❌ ${fails} FAILURE(S).`
