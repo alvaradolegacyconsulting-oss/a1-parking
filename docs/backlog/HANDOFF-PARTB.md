@@ -213,3 +213,87 @@ done it: exports are not in the GO, A1 uses this file against a
 spreadsheet spec (there is a standing TODO about its date format), and
 B78 shows a column insertion here is felt downstream. Say the word and
 it is a one-line change, appended last so nothing shifts.
+
+---
+
+## SHIPPED — 2026-12-21, night
+
+**Deploy state: DEPLOYED.** `main` is `d882b98` and Vercel serves it.
+Part B and Step 5 went to production together, as one merge.
+
+### Deploy proven behaviourally, not by a string scan
+
+`npx tsx --env-file=.env.local scripts/verify-partb-deploy.ts`
+
+Source gates and a green build say what the repo holds, not what Vercel
+serves. Two string scans had already come back empty for reasons that
+had nothing to do with the deploy — Dec 20's three passes over `/claim`,
+and tonight's twenty passes over `/company_admin`, which 307s to the
+login and therefore references no chunks at all. "String not found" meant
+nothing both times.
+
+So the proof is behavioural, on the one Part B surface that serves with
+no session. The script creates a violation, corrects its reason through a
+real company-admin session, puts it in the ticketed state, fetches the
+public ticket over HTTPS, and asserts:
+
+| | |
+|---|---|
+| HTTP 200 | 26,569 bytes |
+| 🔴 `Fire Lane · Corrected` present | **the old build cannot produce this for this row** |
+| no notes text, no Other label | the motorist page renders no notes field, as designed |
+| no actor, no internal reason | neither reaches a page anyone with the link can open |
+| 🔴 an UNCORRECTED ticket on the same build has **no** marker | so the marker tracks the correction rather than always printing |
+
+That one string carries step 4b's projection, step 4a's view,
+`hasCorrectionsOnTicket()` and the deployed render together. The
+negative control is what rules out "the marker always renders" as an
+equally good explanation of the pass.
+
+🔴 The script creates a **publicly reachable ticket**. The token expires
+in five minutes, cleanup runs in a `finally`, every delete is read back,
+and a surviving row is reported as a FAILURE. This is the Dec 20 lesson
+written into the probe: two canaries were left in production that day —
+one confirmed, with a live token — because `bail()` called
+`process.exit()` and skipped cleanup.
+
+### Production read back clean after everything
+
+275 violations (unchanged), 0 `ZZ%` plates, 0 live tokens on probe rows,
+0 correction rows, 0 `VIOLATION_CORRECTED` audit rows, 0 rows flagged
+stranded.
+
+### Gates at merge
+
+| Gate | Result |
+|---|---|
+| `uat -- --step B2` | PASS, 35 checks |
+| `uat -- --step B3` | PASS, 8 checks |
+| `uat -- --step B4` | PASS, 10 checks |
+| `uat -- --step B5` | PASS, 17 checks |
+| `verify:corrections` | all green, 8 sections |
+| `verify:cascadestamp` | green, **enforcing** at baseline 70 |
+| `tsc --noEmit` / `build` | exit 0 / compiles |
+| conflict-marker sweep | 0 |
+
+B5 ran against the live patched RPC and is the execution proof the SQL
+verification said it could not provide.
+
+### 🔴 The cascade re-arm had never shipped
+
+You asked for `verify:cascadestamp` to be re-armed and I reported it
+done. The commit (`d5ce012`) was real but it sat on
+`observed-time-and-photo-hide` one commit PAST where `main` was
+fast-forwarded to, so it never reached `main` or this branch: the gate
+has been running at baseline **68 with enforcement opt-in** ever since,
+quietly passing. Found tonight by running it before the merge.
+
+Cherry-picked in (`5c237d2`). The live count is **70**, exactly the
+re-armed baseline, so it is green and enforcing now — controlled by
+dropping the baseline to 69, which fails with the right message, and
+restoring.
+
+The lesson is not about this gate. **A commit on a branch is not a
+shipped change**, and "I made that edit" is not the same claim as "that
+edit is on main". Reporting the first as the second is how a gate stays
+unarmed for a day while everyone believes it is watching.
