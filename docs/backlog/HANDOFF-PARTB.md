@@ -113,3 +113,103 @@ Three real bugs were caught this way and would not have been caught by reading:
 - The notes label fired for rows whose notes never held a description (decision 3 above).
 
 All fixture containers removed.
+
+---
+
+## UI + UAT — 2026-12-21, evening
+
+**Deploy state: NOT DEPLOYED.** `main` is at `a533c44` (the Dec 20 ship
+record) and Vercel serves that. Part B's code is `076e012` on
+`violation-corrections-part-b`, pushed, unmerged. Nothing in this
+section is live. Per the GO I do not merge to `main` myself.
+
+### Green
+
+| Gate | Result |
+|---|---|
+| `npm run verify:corrections` | all green — 7 sections |
+| `npx tsc --noEmit` | exit 0 |
+| `npm run build` | compiles |
+| `npm run uat -- --step B2` | **PASS, 35 checks** |
+| `npm run uat -- --step B3` | **PASS, 8 checks** |
+| `npm run uat -- --step B4` | **PASS, 10 checks** |
+
+Run on Test-LEGACY only. Test tenant read back clean after: 0 `ZZ%`
+canaries, 0 `violation_corrections` rows, 0 `VIOLATION_CORRECTED` audit
+rows.
+
+### What B4 is for
+
+Both ticket readers resolve the caller — `get_pm_ticket_summary` by role
+row, `get_violation_by_view_token` by token — so **neither is callable
+from the SQL Editor**, and the step 4b verification says so itself. B4
+calls one through a real manager session and the other through a real
+anonymous client. It is the only executed proof that 4b's patch landed
+in a branch either reader actually reaches.
+
+### 🔴 Two defects B4 found that nothing else would have
+
+**1. The Corrected marker on both ticket pages read `v.corrected_at`,
+which those readers do not project.** 22 keys under `violation` on the
+motorist's ticket, 25 on the manager's; `corrected_at` is in neither.
+It compiled, it type-checked, and it was `undefined` on every ticket.
+This is the same defect as `observed_at` going missing from the motorist
+ticket for a day — same two functions, three weeks later, because both
+project an explicit key list. Fixed: the ticket surfaces call
+`hasCorrectionsOnTicket()`, which reads `corrections_view`; their types
+no longer declare `corrected_at` at all, so it cannot compile there
+again; and gate section 7 fails if either page reads it. Controlled by
+reintroducing the bug (red) and restoring (green).
+
+The operator **lists** are the other way round — they select columns, so
+they have `corrected_at` and no `corrections_view`. That is why these
+are two functions and not one clever one.
+
+**2. A corrected violation reaches a ticket by exactly one route.**
+`get_pm_ticket_summary` refuses `not_ticketed` unless
+`tow_ticket_generated` is true, and the view token is minted only by the
+stamping path — while Part B refuses to correct anything already
+ticketed. So: **corrected while still correctable, ticketed
+afterwards.** B4 sets that order up and asserts both ends of it
+(`B4.0`). Every `corrections_view` that appears on a production ticket
+will have arrived this way.
+
+### 🔴 OPEN — the PRINTED tow ticket does not label the stranded "Other" text
+
+Your ruling says every view **including the ticket** labels notes that
+were an Other description. Two surfaces print notes with a bare `Notes`
+label and I have **not** changed them:
+
+- `app/driver/page.tsx:2115` and `:2198` — the driver's print at the scene
+- `app/company_admin/page.tsx:4525` and `:4584` — the CA's legacy inline reprint
+
+The web ticket at `/ticket/view/[token]` is **not** affected: it renders
+no notes field at all, so there is nothing there to mislabel.
+
+Why I stopped rather than patched it: the flag lives in
+`violation_correction_public_view`, which step 4a grants to **nobody**,
+and the driver path has no route to the history at all (step 3 is CA +
+admin, correctly). So the fix is a DB change and therefore yours to
+apply, not mine to improvise.
+
+**Recommended step 5** (not written yet — your call first): add
+`violations.notes_are_original_other_description BOOLEAN NOT NULL
+DEFAULT false` and have `correct_violation_fields` set it in the one
+branch where the fact becomes true — the type moving away from `other`
+when the original was `other`. Every surface then reads a plain column,
+including the two print paths and any future one, with no grant and no
+projection change. One column, one assignment, one new verification.
+
+### Deliberately NOT changed: the tow-records CSV
+
+`exportTowbook` (`app/company_admin/page.tsx:4238`) exports Violation
+Type, Location, the vehicle fields and Notes — all correctable. A
+corrected row exports its corrected values, which is right, but nothing
+in the file says a row was corrected, and a row corrected away from
+Other exports the stranded text under a plain `Notes` header.
+
+Appending a `Corrected` column at the end would fix both. I have not
+done it: exports are not in the GO, A1 uses this file against a
+spreadsheet spec (there is a standing TODO about its date format), and
+B78 shows a column insertion here is felt downstream. Say the word and
+it is a one-line change, appended last so nothing shifts.
