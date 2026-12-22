@@ -51,6 +51,7 @@ const SQL_READER = 'docs/backlog/wip-partb_step3_corrections_reader.sql'
 const LIB = 'app/lib/violation-corrections.ts'
 const REASONS = 'app/lib/tow-reasons.ts'
 const MODAL = 'app/components/PostConfirmationEditModal.tsx'
+const PANEL = 'app/components/ViolationCorrectionPanel.tsx'
 
 console.log('── 1. the reason vocabulary is identical in TypeScript and SQL ──')
 {
@@ -167,10 +168,37 @@ console.log('\n── 4. the CA gate is inside the component, not on the call si
     (modal.match(/canCorrect\s*&&/g) ?? []).length > 0,
     'declaring the guard and not using it is the same as not having it',
   )
+  // The RPC call lives in the panel, so the check follows it there
+  // rather than asserting a string in a file that no longer holds it.
+  const panel = stripComments(read(PANEL))
   chk(
-    `${MODAL}: calls correct_violation_fields`,
-    /correct_violation_fields/.test(modal),
-    'the modal is the correction surface',
+    `${PANEL}: calls correct_violation_fields`,
+    /correct_violation_fields/.test(panel),
+    'the panel is the correction surface',
+  )
+  chk(
+    `${MODAL}: renders the panel`,
+    /<ViolationCorrectionPanel/.test(modal),
+    'the guard has to be guarding something',
+  )
+
+  // 🔴 AND NOTHING ELSE MAY MOUNT IT. The guard is only worth anything
+  // while the modal is the single mount point: a manager surface that
+  // rendered the panel directly would get correction authority with no
+  // gate at all. Counted, so a second mount cannot hide behind the first.
+  const { execFileSync } = require('node:child_process') as typeof import('node:child_process')
+  let mounts: string[] = []
+  try {
+    const out = execFileSync('grep', ['-rln', '<ViolationCorrectionPanel',
+      'app', '--include=*.tsx'], { encoding: 'utf8' })
+    mounts = out.split('\n').filter(Boolean)
+  } catch { /* no matches */ }
+  chk(
+    'the panel is mounted in exactly one place',
+    mounts.length === 1 && mounts[0] === MODAL,
+    mounts.length === 0
+      ? 'nothing mounts it'
+      : `${mounts.join(', ')} — any mount outside ${MODAL} bypasses the canCorrect guard`,
   )
 }
 

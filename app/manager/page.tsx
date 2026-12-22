@@ -7,6 +7,7 @@ import { printQRSign } from '../lib/qr-print'
 import { supabase } from '../supabase'
 import { logAudit } from '../lib/audit'
 import { displayTowReason } from '../lib/tow-reasons'
+import { CORRECTED_MARKER } from '../lib/violation-corrections'
 // B70 → B75: manual plate lookup tab. hasFeature(MANAGER_PLATE_LOOKUP)
 // gates visibility; the pm_plate_lookup RPC enforces role + property
 // scoping server-side regardless. Flag is true on every tier across
@@ -4403,6 +4404,7 @@ export default function ManagerPortal() {
                     <span style={{ color: v.observed_at ? '#fbbf24' : '#555', fontSize:'9px', display:'block' }}>
                       {observedRecordedFull(v.observed_at, v.created_at)}
                       {v.observed_at_corrected_at ? <span style={{ color:'#888' }}> · corrected</span> : null}
+                      {v.corrected_at ? <span style={{ color:'#fbbf24' }}> · {CORRECTED_MARKER}</span> : null}
                     </span>
                   </span>
                 </div>
@@ -5855,6 +5857,7 @@ export default function ManagerPortal() {
                     <p style={{ color:'#555', fontSize:'11px', margin:'0', textAlign:'right' }}>
                       {observedRecordedFull(v.observed_at, v.created_at)}
                       {v.observed_at_corrected_at ? <span style={{ color:'#888' }}> · corrected</span> : null}
+                      {v.corrected_at ? <span style={{ color:'#fbbf24' }}> · {CORRECTED_MARKER}</span> : null}
                     </p>
                   </div>
                   <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:'6px', fontSize:'12px' }}>
