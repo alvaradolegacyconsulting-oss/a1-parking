@@ -93,5 +93,14 @@ export const config = {
   // scripts/verify-route-exposure.ts exists to stop: it enumerates the
   // build's own route list and FAILS on any route with no declared
   // expectation, so a new route cannot be forgotten — only declared.
-  matcher: ['/((?!_next/static|_next/image|favicon.ico|icon.png|apple-icon.png|icon-192.png|icon-512.png|manifest.webmanifest|robots.txt|sitemap.xml|brand/).*)'],
+  //
+  // 2026-12-22 — added api/version. Same class by the rule above: it is
+  // read by a DEPLOY CHECK, never by a person, and there is no session
+  // for the guard to decide anything about. It is in the matcher
+  // exclusion rather than publicPaths for a second reason specific to
+  // it: a check that asks "which commit is live?" must get an answer
+  // before anyone logs in — including when the thing that broke IS the
+  // login page. robots.txt already disallows /api/ (prefix match), so
+  // no crawler is invited.
+  matcher: ['/((?!_next/static|_next/image|favicon.ico|icon.png|apple-icon.png|icon-192.png|icon-512.png|manifest.webmanifest|robots.txt|sitemap.xml|api/version|brand/).*)'],
 }

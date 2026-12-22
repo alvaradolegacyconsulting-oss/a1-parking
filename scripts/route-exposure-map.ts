@@ -180,6 +180,23 @@ export const ROUTE_EXPOSURE: Record<string, Expectation> = {
     note: 'Anonymous GET by design (B66.3): /signup reads it BEFORE the user reaches the auth-gated flow. Returns only whether public signup is open.',
   },
 
+  // ── Deploy identity: anonymous, machine-read ──────────────────────
+  // Asserted on CONTENT, not status. A 200 here proves almost nothing:
+  // the failure this route exists to rule out is a response that LOOKS
+  // fine and carries no SHA. `"commit"` is the one token a login page,
+  // an error shell or an empty body cannot contain.
+  //
+  // 🔴 The marker is the KEY, not a value. Locally there is no
+  // VERCEL_GIT_COMMIT_SHA, so the body is {"commit":null} — which is
+  // this route working correctly, and must stay a pass here. Deciding
+  // whether a null means "not deployed" belongs to
+  // scripts/verify-deployed-commit.ts, which exits 2 on it.
+  '/api/version': {
+    kind: 'content',
+    marker: '"commit"',
+    note: 'The commit SHA and nothing else, for proving which build Vercel serves. In the middleware MATCHER EXCLUSION (not publicPaths) — machine-read, and it has to answer before anyone can log in, including when the login page is what broke.',
+  },
+
   // ── Cron: public route, own bearer check ──────────────────────────
   '/api/cron/dunning': { kind: 'auth-required', note: 'In publicPaths so Vercel Cron can reach it; the handler checks CRON_SECRET itself. 401 here is the handler working.' },
   '/api/cron/sync-permits': { kind: 'auth-required' },
