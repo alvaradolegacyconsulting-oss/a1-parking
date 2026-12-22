@@ -23,6 +23,11 @@
 // Signal handlers are installed because `finally` does not run on
 // SIGINT/SIGTERM.
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
+import {
+  correctionNotesLabel,
+  notesAreStrandedOtherDescription,
+  ORIGINAL_OTHER_DESCRIPTION_LABEL,
+} from '../app/lib/violation-corrections'
 import { execFileSync } from 'child_process'
 import { sessionAs } from './lib/smoke-auth'
 
@@ -205,11 +210,16 @@ function runGate(script: string, label: string) {
 // ════════════════════════════════════════════════════════════════════
 // STEPS
 // ════════════════════════════════════════════════════════════════════
-type Step = { n: number; title: string; run: () => Promise<void> }
+// 🔴 `n` IS A STRING. Part B's steps are B2/B3/B4 in the GO and in
+// every SQL file's header, and `Number('B2')` is NaN — the parser below
+// used to reject that as a usage error, which would have sent anyone
+// following the apply table to --list to guess a number the documents
+// never mention.
+type Step = { n: string; title: string; run: () => Promise<void> }
 
 const STEPS: Step[] = [
   {
-    n: 1,
+    n: '1',
     title: 'Observed time — stamp rules and every role refusal',
     run: async () => {
       if (!await hasColumn('violations', 'observed_at')) {
@@ -241,7 +251,7 @@ const STEPS: Step[] = [
     },
   },
   {
-    n: 3,
+    n: '3',
     title: 'CA correction — range, reason, audit shape, role refusals',
     run: async () => {
       if (!await hasColumn('violations', 'observed_at_corrected_at')) {
@@ -282,7 +292,7 @@ const STEPS: Step[] = [
     },
   },
   {
-    n: 4,
+    n: '4',
     title: 'Add / hide / unhide photos — the full role matrix',
     run: async () => {
       if (!await hasColumn('violation_photos', 'hidden_at')) {
@@ -296,7 +306,7 @@ const STEPS: Step[] = [
     },
   },
   {
-    n: 6,
+    n: '6',
     title: 'vehicle_inactive record type — widened, not dropped',
     run: async () => {
       const v = await canary()
@@ -332,7 +342,7 @@ const STEPS: Step[] = [
     },
   },
   {
-    n: 7,
+    n: '7',
     title: '/claim pending — the message, and what it must not do',
     run: async () => {
       runGate('scripts/verify-claim-pending.ts', '/claim pending invariants')
@@ -359,7 +369,7 @@ const STEPS: Step[] = [
     },
   },
   {
-    n: 8,
+    n: '8',
     title: 'Tow reference — rules, role refusals, no fee, no status change',
     run: async () => {
       if (!await hasColumn('violations', 'tow_reference_set_at')) {
@@ -452,7 +462,7 @@ const STEPS: Step[] = [
     },
   },
   {
-    n: 9,
+    n: '9',
     title: 'Visitor-pass double tap — a revoked pass is not handed back',
     run: async () => {
       // verify:prohibitions runs the exact scenario: live pass → prohibit
@@ -499,11 +509,566 @@ const STEPS: Step[] = [
     },
   },
   {
-    n: 10,
+    n: '10',
     title: 'Cascade stamp and the plate-state gate',
     run: async () => {
       runGate('scripts/verify-cascade-stamp.ts', 'cascade deactivation stamp')
       runGate('scripts/verify-plate-state.ts', 'plate-state list')
+    },
+  },
+  {
+    n: 'B2',
+    title: 'Part B — correct a violation without voiding it: the whole refusal matrix',
+    run: async () => {
+      if (!await hasColumn('violations', 'corrected_at')) {
+        notApplied('violations.corrected_at does not exist',
+          'docs/backlog/wip-partb_step1_corrections_table.sql')
+      }
+      runGate('scripts/verify-violation-corrections.ts', 'correction vocabulary and surfaces')
+
+      const CA = await actorFor('company_admin')
+      const caS = await sessionAs(CA)
+      const v = await canary({ confirmed: true })
+      // 🔴 COUNTED, NOT HARDCODED. B2.31 asserts one audit row per
+      // ACCEPTED call; a literal 5 went red the moment a check was added
+      // above it, which is a gate that fails for the gate's own reasons.
+      let accepted = 0
+      const correct = async (args: Record<string, unknown>) => {
+        const r = await caS.client.rpc('correct_violation_fields', { p_violation_id: v.id, ...args })
+        if (r.data?.ok === true) accepted++
+        return r
+      }
+
+      // ── the happy path, one field ──────────────────────────────────
+      const r1 = await correct({ p_violation_type: 'fire_lane', p_reason: 'wrong reason selected on the phone' })
+      chk('B2.1 a CA can correct the reason', r1.data?.ok === true,
+        `got ${JSON.stringify(r1.data) || r1.error?.message}`)
+      chk('B2.2 …and the RPC names the field it changed',
+        JSON.stringify(r1.data?.fields ?? []) === JSON.stringify(['violation_type']),
+        JSON.stringify(r1.data?.fields))
+
+      const after1 = await db.from('violations')
+        .select('violation_type, corrected_at, voided_at, is_confirmed').eq('id', v.id).single()
+      chk('B2.3 …the stored value is the corrected one', after1.data?.violation_type === 'fire_lane',
+        JSON.stringify(after1.data?.violation_type))
+      chk('B2.4 …corrected_at is stamped', !!after1.data?.corrected_at, JSON.stringify(after1.data?.corrected_at))
+      // 🔴 THE WHOLE POINT OF PART B. A correction is not a void: the
+      // violation stays confirmed and un-voided, or we have built an
+      // expensive way to do what void_violation already did.
+      chk('B2.5 🔴 …and the violation is NOT voided and stays confirmed',
+        after1.data?.voided_at === null && after1.data?.is_confirmed === true,
+        `voided_at=${JSON.stringify(after1.data?.voided_at)} is_confirmed=${JSON.stringify(after1.data?.is_confirmed)}`)
+
+      // ── history keeps the ORIGINAL, not just the latest ────────────
+      const h1 = await caS.client.rpc('get_violation_corrections', { p_violation_id: v.id })
+      const rows1 = (h1.data?.corrections ?? []) as Array<Record<string, unknown>>
+      chk('B2.6 the history has the correction', rows1.length === 1, `${rows1.length} row(s)`)
+      chk('B2.7 🔴 …and it holds the value that was REPLACED',
+        rows1[0]?.old_value === 'No permit' && rows1[0]?.new_value === 'fire_lane',
+        JSON.stringify(rows1[0]))
+
+      // ── several fields in one call ─────────────────────────────────
+      const r2 = await correct({
+        p_location: 'Building A rear lot', p_vehicle_make: 'Toyota',
+        p_vehicle_model: 'Camry', p_vehicle_color: 'Silver',
+        p_reason: 'vehicle details transposed from the wrong car',
+      })
+      const f2 = ((r2.data?.fields ?? []) as string[]).slice().sort()
+      chk('B2.8 four fields correct in one call',
+        r2.data?.ok === true && JSON.stringify(f2) ===
+          JSON.stringify(['location', 'vehicle_color', 'vehicle_make', 'vehicle_model']),
+        `${JSON.stringify(r2.data)}`)
+
+      // ── notes are ADD-ONLY ─────────────────────────────────────────
+      await db.from('violations').update({ notes: 'original note from the phone' }).eq('id', v.id)
+      const r3 = await correct({ p_append_note: 'the gate camera also caught it', p_reason: 'adding context from the camera' })
+      const n3 = await db.from('violations').select('notes').eq('id', v.id).single()
+      const notes3 = String(n3.data?.notes ?? '')
+      chk('B2.9 appending a note succeeds', r3.data?.ok === true, JSON.stringify(r3.data))
+      // 🔴 THE ORIGINAL TEXT SURVIVES. A correction may never rewrite
+      // what the driver wrote at the scene — the record of what was
+      // observed is the evidence, and an edit to it is indistinguishable
+      // from a fabrication after the fact.
+      chk('B2.10 🔴 …and the original note is still there, with the new text after it',
+        notes3.startsWith('original note from the phone') && notes3.includes('the gate camera also caught it'),
+        JSON.stringify(notes3))
+
+      // ── "Other" ────────────────────────────────────────────────────
+      const o1 = await correct({ p_violation_type: 'other', p_reason: 'none of the codes fit this one' })
+      chk('B2.11 correcting TO Other with no description is refused',
+        errKey(o1) === 'other_requires_description', `got ${JSON.stringify(o1.data) || o1.error?.message}`)
+      const o2 = await correct({ p_violation_type: 'other', p_other_description: 'too short', p_reason: 'none of the codes fit this one' })
+      chk('B2.12 …a description under 10 characters is refused',
+        errKey(o2) === 'other_description_too_short', `got ${JSON.stringify(o2.data) || o2.error?.message}`)
+      const o3 = await correct({
+        p_violation_type: 'other', p_other_description: 'parked across the dumpster approach',
+        p_reason: 'none of the codes fit this one',
+      })
+      chk('B2.13 …a real description is accepted', o3.data?.ok === true, JSON.stringify(o3.data))
+      const h3 = await caS.client.rpc('get_violation_corrections', { p_violation_id: v.id })
+      const otherRow = ((h3.data?.corrections ?? []) as Array<Record<string, unknown>>)
+        .find(c => c.field === 'violation_type' && c.new_value === 'other')
+      // 🔴 ON THE CORRECTION, NOT IN NOTES. Jose's ruling: the Other
+      // description travels with the correction that introduced it.
+      // Appending it to notes would have made it indistinguishable from
+      // the driver's own text and would have survived a later move away
+      // from Other with nothing to mark it.
+      chk('B2.14 🔴 …and the description is stored ON THE CORRECTION, not appended to notes',
+        otherRow?.other_description === 'parked across the dumpster approach' &&
+          !String(n3.data?.notes ?? '').includes('dumpster'),
+        JSON.stringify(otherRow?.other_description))
+      const o4 = await correct({ p_vehicle_make: 'Honda', p_other_description: 'a description with no Other', p_reason: 'this should be refused' })
+      chk('B2.15 a description without Other is refused',
+        errKey(o4) === 'description_without_other', `got ${JSON.stringify(o4.data) || o4.error?.message}`)
+
+      // ── correcting AWAY from Other leaves the notes alone ──────────
+      const notesBefore = (await db.from('violations').select('notes').eq('id', v.id).single()).data?.notes
+      const o5 = await correct({ p_violation_type: 'no_parking_permit', p_reason: 'a standard code does fit after all' })
+      const notesAfter = (await db.from('violations').select('notes').eq('id', v.id).single()).data?.notes
+      chk('B2.16 correcting away from Other succeeds', o5.data?.ok === true, JSON.stringify(o5.data))
+      chk('B2.17 🔴 …and leaves the notes byte-for-byte untouched', notesAfter === notesBefore,
+        `before ${JSON.stringify(notesBefore)} / after ${JSON.stringify(notesAfter)}`)
+
+      // ── input refusals ─────────────────────────────────────────────
+      const bad: Array<[string, string, Record<string, unknown>]> = [
+        ['B2.18 an unknown reason code is refused', 'invalid_violation_type',
+          { p_violation_type: 'no such code', p_reason: 'this should be refused' }],
+        ['B2.19 no reason is refused', 'reason_required',
+          { p_vehicle_make: 'Ford', p_reason: 'hi' }],
+        ['B2.20 correcting nothing is refused', 'nothing_to_correct',
+          { p_reason: 'nothing is being corrected here' }],
+        ['B2.21 a blank value is refused rather than stored', 'empty_after_trim',
+          { p_location: '   ', p_reason: 'this should be refused' }],
+        ['B2.22 an over-long value is refused', 'value_too_long',
+          { p_location: 'x'.repeat(121), p_reason: 'this should be refused' }],
+        ['B2.23 an over-long note is refused', 'note_too_long',
+          { p_append_note: 'y'.repeat(1001), p_reason: 'this should be refused' }],
+      ]
+      for (const [label, key, args] of bad) {
+        const r = await correct(args)
+        chk(label, errKey(r) === key, `expected ${key}, got ${JSON.stringify(r.data) || r.error?.message}`)
+      }
+      // 🔴 READ THE STORED VALUE, DO NOT ASSUME IT. The first version of
+      // this check reused 'Honda' from B2.15 — but B2.15 was REFUSED
+      // (description_without_other), so Honda was never stored and the
+      // call was a genuine change that the RPC correctly accepted. The
+      // gate blamed shipped SQL for its own bad premise, the same shape
+      // of error as step 8's pinned clock.
+      const cur = await db.from('violations').select('vehicle_make').eq('id', v.id).single()
+      const same = await correct({ p_vehicle_make: cur.data?.vehicle_make as string, p_reason: 'the same value again' })
+      chk('B2.24 correcting a field to the value it already holds is refused',
+        errKey(same) === 'no_change',
+        `stored ${JSON.stringify(cur.data?.vehicle_make)} → got ${JSON.stringify(same.data) || same.error?.message}`)
+
+      // ── who may not correct ────────────────────────────────────────
+      const beforeRole = await db.from('violations').select('vehicle_color, notes').eq('id', v.id).single()
+      for (const role of ['manager', 'leasing_agent', 'resident'] as const) {
+        const email = role === 'leasing_agent' ? LEASING : await actorFor(role)
+        const s = await sessionAs(email)
+        const r = await s.client.rpc('correct_violation_fields', {
+          p_violation_id: v.id, p_vehicle_color: 'Black', p_reason: 'this should be refused',
+        })
+        chk(`B2.25 ${role} cannot correct a violation`, errKey(r) === 'role_not_authorized',
+          `got ${JSON.stringify(r.data) || r.error?.message}`)
+      }
+      const dS = await sessionAs(DRIVER)
+      const dr = await dS.client.rpc('correct_violation_fields', {
+        p_violation_id: v.id, p_vehicle_color: 'Black', p_reason: 'the issuing driver should not be able to do this',
+      })
+      // The driver who wrote the ticket is the one person with a motive
+      // to rewrite it, which is why authorship grants nothing here.
+      chk('B2.26 🔴 the issuing driver cannot correct their own violation',
+        errKey(dr) === 'role_not_authorized', `got ${JSON.stringify(dr.data) || dr.error?.message}`)
+      const afterRole = await db.from('violations').select('vehicle_color, notes').eq('id', v.id).single()
+      chk('B2.27 …and none of the four refusals changed a field',
+        afterRole.data?.vehicle_color === beforeRole.data?.vehicle_color &&
+          afterRole.data?.notes === beforeRole.data?.notes,
+        `${JSON.stringify(beforeRole.data)} → ${JSON.stringify(afterRole.data)}`)
+
+      // ── state refusals, each on its own canary ─────────────────────
+      const voided = await canary({ confirmed: true, voided: true })
+      const rv = await caS.client.rpc('correct_violation_fields', {
+        p_violation_id: voided.id, p_vehicle_make: 'Toyota', p_reason: 'a voided violation cannot be corrected',
+      })
+      chk('B2.28 a voided violation cannot be corrected', errKey(rv) === 'voided',
+        `got ${JSON.stringify(rv.data) || rv.error?.message}`)
+
+      const towed = await canary({ confirmed: true })
+      // 🔴 THE FLAG, NOT THE STATUS. Measured on production 2026-12-21:
+      // 35 rows carry tow_ticket_generated and only 30 sit at
+      // status='tow_ticket' — the other 5 advanced to resolved or
+      // disputed with a ticket already printed. A status gate would have
+      // let a correction through on every one of them, which is the case
+      // that matters: the printed ticket in the driver's hand would no
+      // longer match the record.
+      await db.from('violations').update({
+        status: 'resolved', tow_ticket_generated: true,
+        tow_ticket_generated_at: new Date().toISOString(),
+      }).eq('id', towed.id)
+      const rt = await caS.client.rpc('correct_violation_fields', {
+        p_violation_id: towed.id, p_vehicle_make: 'Toyota', p_reason: 'a printed tow ticket cannot be corrected',
+      })
+      chk('B2.29 🔴 a violation with a tow ticket is refused EVEN AT status=resolved',
+        errKey(rt) === 'tow_ticket_exists', `got ${JSON.stringify(rt.data) || rt.error?.message}`)
+
+      const missing = await caS.client.rpc('correct_violation_fields', {
+        p_violation_id: 2147483000, p_vehicle_make: 'Toyota', p_reason: 'this violation does not exist',
+      })
+      chk('B2.30 an unknown violation id is refused', errKey(missing) === 'not_found',
+        `got ${JSON.stringify(missing.data) || missing.error?.message}`)
+
+      // ── one audit row per call, not one per field ──────────────────
+      const audit = await db.from('audit_logs').select('id, action, old_values, new_values')
+        .eq('table_name', 'violations').eq('record_id', String(v.id)).eq('action', 'VIOLATION_CORRECTED')
+      const hAll = await caS.client.rpc('get_violation_corrections', { p_violation_id: v.id })
+      const fieldRows = ((hAll.data?.corrections ?? []) as unknown[]).length
+      chk('B2.31 every accepted correction wrote exactly one audit row',
+        (audit.data ?? []).length === accepted,
+        `${(audit.data ?? []).length} VIOLATION_CORRECTED row(s), ${accepted} accepted call(s)`)
+      // One row per CALL in the audit, one per FIELD in the history: the
+      // four-field call at B2.8 is what makes these two numbers differ,
+      // and if they ever match the audit has started counting fields.
+      chk('B2.32 🔴 …and the history holds MORE rows than the audit (one per field, not per call)',
+        fieldRows > (audit.data ?? []).length,
+        `${fieldRows} correction row(s) vs ${(audit.data ?? []).length} audit row(s)`)
+    },
+  },
+  {
+    n: 'B3',
+    title: 'Part B — the correction history is company-admin only',
+    run: async () => {
+      if (!await hasColumn('violations', 'corrected_at')) {
+        notApplied('violations.corrected_at does not exist',
+          'docs/backlog/wip-partb_step1_corrections_table.sql')
+      }
+      const CA = await actorFor('company_admin')
+      const caS = await sessionAs(CA)
+      const v = await canary({ confirmed: true })
+
+      // An UNCORRECTED violation: the reader must say "none", not fail.
+      const empty = await caS.client.rpc('get_violation_corrections', { p_violation_id: v.id })
+      // 🔴 ABSENCE IS NOT A FAILURE. "no corrections" and "could not
+      // read the corrections" are different answers and the UI shows
+      // different things for each; a reader that returns an error for an
+      // uncorrected violation makes every clean record look broken.
+      chk('B3.1 🔴 an uncorrected violation returns an empty list, not an error',
+        empty.data?.ok === true && Array.isArray(empty.data?.corrections) &&
+          (empty.data!.corrections as unknown[]).length === 0 && empty.data?.count === 0,
+        `${JSON.stringify(empty.data)}${empty.error ? ' / RAISED ' + empty.error.message : ''}`)
+
+      await caS.client.rpc('correct_violation_fields', {
+        p_violation_id: v.id, p_vehicle_color: 'Silver', p_reason: 'the colour was logged from the wrong car',
+      })
+      const got = await caS.client.rpc('get_violation_corrections', { p_violation_id: v.id })
+      const rows = (got.data?.corrections ?? []) as Array<Record<string, unknown>>
+      chk('B3.2 a CA reads the history', got.data?.ok === true && rows.length === 1, JSON.stringify(got.data))
+      chk('B3.3 …and it names the actor, the time and the reason',
+        !!rows[0]?.corrected_by && !!rows[0]?.corrected_at &&
+          rows[0]?.reason === 'the colour was logged from the wrong car',
+        JSON.stringify(rows[0]))
+
+      for (const role of ['manager', 'leasing_agent', 'resident'] as const) {
+        const email = role === 'leasing_agent' ? LEASING : await actorFor(role)
+        const s = await sessionAs(email)
+        const r = await s.client.rpc('get_violation_corrections', { p_violation_id: v.id })
+        chk(`B3.4 ${role} cannot read the correction history`, refused(r, 'role_not_authorized'),
+          `got ${JSON.stringify(r.data) ?? ''}${r.error ? ' / RAISED ' + r.error.message : ''}`)
+      }
+      const dS = await sessionAs(DRIVER)
+      const dr = await dS.client.rpc('get_violation_corrections', { p_violation_id: v.id })
+      chk('B3.5 the issuing driver cannot read the correction history',
+        refused(dr, 'role_not_authorized'),
+        `got ${JSON.stringify(dr.data) ?? ''}${dr.error ? ' / RAISED ' + dr.error.message : ''}`)
+
+      // 🔴 THE TABLE IS NOT READABLE DIRECTLY. RLS is on with zero
+      // policies and both roles are REVOKEd, so the reader function is
+      // the only door. A client that could select the table would have
+      // the actor and the internal reason for every correction in the
+      // company.
+      const direct = await caS.client.from('violation_corrections').select('id').limit(1)
+      chk('B3.6 🔴 a CA cannot read violation_corrections directly, only through the reader',
+        (direct.data ?? []).length === 0,
+        `${(direct.data ?? []).length} row(s)${direct.error ? ' / ' + direct.error.message : ' / no error (RLS filtered)'}`)
+    },
+  },
+  {
+    n: 'B4',
+    title: 'Part B — what the manager ticket and the motorist ticket show',
+    run: async () => {
+      if (!await hasColumn('violations', 'corrected_at')) {
+        notApplied('violations.corrected_at does not exist',
+          'docs/backlog/wip-partb_step1_corrections_table.sql')
+      }
+      const CA = await actorFor('company_admin')
+      const caS = await sessionAs(CA)
+      const v = await canary({ confirmed: true })
+      // ── 🔴 CORRECT FIRST, THEN TICKET. THIS IS THE ONLY REACHABLE
+      // ORDER, and the first version of this step had it backwards.
+      // get_pm_ticket_summary refuses with 'not_ticketed' unless
+      // tow_ticket_generated is true, and get_violation_by_view_token
+      // needs a token that only the stamping path mints — while Part B
+      // refuses to correct anything whose tow_ticket_generated is true.
+      // So a corrected violation reaches either ticket surface by
+      // exactly one route: corrected while still correctable, ticketed
+      // afterwards. Every corrections_view on a ticket in production
+      // will have arrived this way.
+      const cr = await caS.client.rpc('correct_violation_fields', {
+        p_violation_id: v.id, p_violation_type: 'fire_lane',
+        p_reason: 'the wrong code was picked at the scene',
+      })
+      if (cr.data?.ok !== true) {
+        chk('B4.0 the canary is corrected before it is ticketed', false,
+          `correct_violation_fields refused: ${JSON.stringify(cr.data) || cr.error?.message}`)
+        return
+      }
+      // 🔴 THE TICKET STATE IS WRITTEN HERE, NOT STAMPED. stamp_tow_ticket
+      // needs a storage facility, and the only ones that exist belong to
+      // Demo Company and to A1 — a production tenant this session does
+      // not touch. So the flag and the token are written as the service
+      // role on a test-tenant canary. SAY WHAT THAT MEANS: B4 proves
+      // what the two READERS project for a corrected violation, and
+      // proves nothing about stamping, which step 8 covers.
+      const token = `uatb4${Date.now()}${'x'.repeat(32)}`.slice(0, 43)
+      const stamp = await db.from('violations').update({
+        tow_ticket_generated: true,
+        tow_ticket_generated_at: new Date().toISOString(),
+        view_token: token,
+        view_token_expires_at: new Date(Date.now() + 7 * 86400_000).toISOString(),
+      }).eq('id', v.id).select('id, view_token, tow_ticket_generated')
+      if (stamp.error || !(stamp.data ?? []).length) {
+        chk('B4.0 the canary can be put into the ticketed state', false,
+          `could not write the ticket state: ${stamp.error?.message ?? 'no row returned'}`)
+        return
+      }
+      // A correction after the ticket must now be refused — the same
+      // guard B2.29 measures, re-measured here because this step is the
+      // one that depends on the order being enforced.
+      const late = await caS.client.rpc('correct_violation_fields', {
+        p_violation_id: v.id, p_vehicle_make: 'Toyota', p_reason: 'this should be refused now',
+      })
+      chk('B4.0 🔴 once ticketed, the same violation can no longer be corrected',
+        errKey(late) === 'tow_ticket_exists', `got ${JSON.stringify(late.data) || late.error?.message}`)
+
+      // ── the manager's summary ──────────────────────────────────────
+      // 🔴 THIS IS THE CHECK THE SQL VERIFICATION CANNOT DO.
+      // get_pm_ticket_summary resolves the caller's role, so calling it
+      // from the SQL Editor (where the caller is postgres with no role
+      // row) refuses before it reaches the projection. Only a real
+      // manager session proves step 4b's patch landed in a reachable
+      // branch of that function.
+      const mgr = await sessionAs(await actorFor('manager'))
+      const pm = await mgr.client.rpc('get_pm_ticket_summary', { p_violation_id: v.id })
+      // 🔴 NESTED, LIKE THE PUBLIC READER. This is the SECOND time the
+      // same wrong assumption cost a red run: the Dec 21 note recording
+      // "get_pm_ticket_summary is FLAT" was taken from a measurement of
+      // the inner object, and the first version of this step looked for
+      // corrections_view at the top level and reported a patch that had
+      // landed correctly as missing. Unwrap, then look.
+      const pmOuter = (pm.data ?? {}) as Record<string, unknown>
+      const pmv = (pmOuter.violation ?? pmOuter) as Record<string, unknown>
+      chk('B4.1 a manager can read the ticket summary', !pm.error && !!pmv.id,
+        `${pm.error ? pm.error.message : 'outer keys: ' + Object.keys(pmOuter).sort().join(', ')}`)
+      const pmView = pmv.corrections_view as Record<string, unknown> | undefined
+      chk('B4.2 🔴 …and it carries corrections_view (step 4b reached the manager reader)',
+        !!pmView, `keys present: ${Object.keys(pmv).sort().join(', ')}`)
+      chk('B4.3 …which reports the correction', Number(pmView?.count ?? 0) === 1,
+        JSON.stringify(pmView))
+      const pmRows = (pmView?.corrections ?? []) as Array<Record<string, unknown>>
+      chk('B4.4 …showing the value that was replaced', pmRows[0]?.old_value === 'No permit',
+        JSON.stringify(pmRows[0]))
+      // The manager is told WHAT changed and never WHO changed it or
+      // why. The actor and the internal reason are CA-only (B3), and
+      // this is the surface where that boundary is easiest to lose: the
+      // reader projects the public view, not the table.
+      chk('B4.5 🔴 …and names neither the actor nor the internal reason',
+        pmRows.length > 0 && pmRows.every(c => !('corrected_by' in c) && !('reason' in c)),
+        JSON.stringify(pmRows[0]))
+
+      // ── the motorist's ticket, through the token, as anon ──────────
+      const tok = await db.from('violations').select('view_token').eq('id', v.id).single()
+      if (!tok.data?.view_token) {
+        chk('B4.6 the canary has a view token to read the public ticket with', false,
+          'no view_token — cannot measure the motorist surface')
+      } else {
+        // 🔴 ANON, NOT THE SERVICE ROLE. The motorist is not signed in;
+        // reading this with db would prove the projection and nothing
+        // about who can reach it.
+        const anon = createClient(URL, process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ?? '', { auth: { persistSession: false } })
+        const pub = await anon.rpc('get_violation_by_view_token', { p_token: tok.data.view_token })
+        // 🔴 NESTED. This reader returns { violation, photos }; the
+        // 4b verification's first version looked for corrections_view at
+        // the top level, found 'photos, violation', and reported a false
+        // failure on a patch that was correct.
+        const outer = (pub.data ?? {}) as Record<string, unknown>
+        const inner = (outer.violation ?? outer) as Record<string, unknown>
+        chk('B4.6 the motorist ticket is readable with the token and no session',
+          !pub.error && !!inner.id, `${pub.error?.message ?? Object.keys(outer).sort().join(', ')}`)
+        const pubView = inner.corrections_view as Record<string, unknown> | undefined
+        chk('B4.7 🔴 …and carries corrections_view (step 4b reached the public reader)',
+          !!pubView, `keys under violation: ${Object.keys(inner).sort().join(', ')}`)
+        chk('B4.8 …which reports the correction to the motorist',
+          Number(pubView?.count ?? 0) === 1, JSON.stringify(pubView))
+        const pubRows = (pubView?.corrections ?? []) as Array<Record<string, unknown>>
+        chk('B4.9 🔴 …with no actor and no internal reason on a page anyone with the link can open',
+          pubRows.length > 0 && pubRows.every(c => !('corrected_by' in c) && !('reason' in c)),
+          JSON.stringify(pubRows[0]))
+      }
+    },
+  },
+  {
+    n: 'B5',
+    title: 'Part B — Other, corrected away, ticketed: what the printed ticket says',
+    run: async () => {
+      if (!await hasColumn('violations', 'notes_are_original_other_description')) {
+        notApplied('violations.notes_are_original_other_description does not exist',
+          'docs/backlog/wip-partb_step5_stranded_other_notes.sql')
+      }
+      const CA = await actorFor('company_admin')
+      const caS = await sessionAs(CA)
+
+      // A violation created as Other, with its description in notes --
+      // which is where the create form puts it (app/driver/page.tsx:1406).
+      const DESC = 'parked across the dumpster approach'
+      const v = await canary({ confirmed: true })
+      await db.from('violations').update({ violation_type: 'other', notes: DESC }).eq('id', v.id)
+
+      const before = await db.from('violations')
+        .select('notes_are_original_other_description').eq('id', v.id).single()
+      chk('B5.1 created as Other and never corrected: nothing is stranded',
+        before.data?.notes_are_original_other_description === false,
+        JSON.stringify(before.data))
+      chk('B5.2 …so the print shows the plain label',
+        correctionNotesLabel({ notes_are_original_other_description: false }) === 'Notes',
+        correctionNotesLabel({ notes_are_original_other_description: false }))
+
+      // ── corrected AWAY from Other ──────────────────────────────────
+      const away = await caS.client.rpc('correct_violation_fields', {
+        p_violation_id: v.id, p_violation_type: 'fire_lane',
+        p_reason: 'a standard code fits this one after all',
+      })
+      chk('B5.3 the reason is corrected away from Other', away.data?.ok === true,
+        JSON.stringify(away.data) || away.error?.message)
+
+      // 🔴 THE ROW IS READ WITH THE SAME SELECT THE PRINT PATH USES.
+      // Reading it with select('*') would prove the column is written
+      // and nothing about whether the printed ticket can SEE it -- and
+      // "the column exists but this surface never selected it" is
+      // precisely how the ticket marker was undefined on every ticket
+      // in B4. This is the select from app/company_admin/page.tsx:3996.
+      const PRINT_SELECT =
+        'id, plate, violation_type, property, location, notes, driver_name, created_at, ' +
+        'observed_at, observed_at_corrected_at, corrected_at, notes_are_original_other_description, ' +
+        'vehicle_color, vehicle_make, vehicle_model, vehicle_year'
+      const row = await db.from('violations').select(PRINT_SELECT).eq('id', v.id).single()
+      const pv = (row.data ?? {}) as Record<string, unknown>
+      chk('B5.4 🔴 the flag is set, and the print path\u2019s own select carries it',
+        pv.notes_are_original_other_description === true,
+        `${row.error?.message ?? JSON.stringify(pv.notes_are_original_other_description)}`)
+      chk('B5.5 …the original description is still in notes, unedited', pv.notes === DESC,
+        JSON.stringify(pv.notes))
+      // The label the four print sites will render, from the real row,
+      // through the function they call.
+      chk('B5.6 🔴 …and the printed ticket labels it as the ORIGINAL description',
+        correctionNotesLabel(pv as never) === ORIGINAL_OTHER_DESCRIPTION_LABEL,
+        correctionNotesLabel(pv as never))
+
+      // ── a correction that cannot strand anything must not clear it ──
+      await caS.client.rpc('correct_violation_fields', {
+        p_violation_id: v.id, p_location: 'Building A rear lot',
+        p_reason: 'the space was recorded wrong',
+      })
+      const afterLoc = await db.from('violations')
+        .select('notes_are_original_other_description').eq('id', v.id).single()
+      chk('B5.7 🔴 a LOCATION correction does not clear the flag',
+        afterLoc.data?.notes_are_original_other_description === true,
+        JSON.stringify(afterLoc.data))
+      await caS.client.rpc('correct_violation_fields', {
+        p_violation_id: v.id, p_append_note: 'the gate camera also caught it',
+        p_reason: 'adding context from the camera',
+      })
+      const afterNote = await db.from('violations')
+        .select('notes, notes_are_original_other_description').eq('id', v.id).single()
+      chk('B5.8 a NOTES append does not clear it either',
+        afterNote.data?.notes_are_original_other_description === true,
+        JSON.stringify(afterNote.data?.notes_are_original_other_description))
+      chk('B5.9 …and the original description is still the first thing in notes',
+        String(afterNote.data?.notes ?? '').startsWith(DESC),
+        JSON.stringify(afterNote.data?.notes))
+
+      // ── ticket it, which is only possible in this order ─────────────
+      const token = `uatb5${Date.now()}${'x'.repeat(32)}`.slice(0, 43)
+      await db.from('violations').update({
+        tow_ticket_generated: true, tow_ticket_generated_at: new Date().toISOString(),
+        view_token: token, view_token_expires_at: new Date(Date.now() + 7 * 86400_000).toISOString(),
+      }).eq('id', v.id)
+
+      // The motorist's ticket, through the token, with no session.
+      const anon = createClient(URL, process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ?? '', { auth: { persistSession: false } })
+      const pub = await anon.rpc('get_violation_by_view_token', { p_token: token })
+      const outer = (pub.data ?? {}) as Record<string, unknown>
+      const inner = (outer.violation ?? outer) as Record<string, unknown>
+      const view = inner.corrections_view as Record<string, unknown> | undefined
+      chk('B5.10 the ticketed violation is readable by its token', !pub.error && !!inner.id,
+        pub.error?.message ?? Object.keys(inner).sort().join(', '))
+      chk('B5.11 🔴 the motorist ticket reports the notes as the original description',
+        view?.notes_is_original_other_description === true, JSON.stringify(view))
+      // 🔴 TWO DERIVATIONS OF ONE RULE, MEASURED AGAINST EACH OTHER.
+      // Step 4a derives this inside the view; step 5 stores it on the
+      // row. Same value on two surfaces is a free integrity check, and
+      // taking it is the only thing that keeps the pair from drifting.
+      chk('B5.12 🔴 …and the view agrees with the column, derivation against derivation',
+        view?.notes_is_original_other_description === pv.notes_are_original_other_description,
+        `view ${JSON.stringify(view?.notes_is_original_other_description)} vs column ${JSON.stringify(pv.notes_are_original_other_description)}`)
+      // One function, either source: the print path has the column and
+      // no view, the ticket page has the view and no column.
+      chk('B5.13 the same lib rule answers from the VIEW too',
+        notesAreStrandedOtherDescription({ corrections_view: view as never }) === true,
+        JSON.stringify(view?.notes_is_original_other_description))
+
+      // ── corrected BACK to Other clears it ───────────────────────────
+      // Done on a second canary: this one is ticketed and therefore
+      // locked, which is itself the rule B4.0 measures.
+      const v2 = await canary({ confirmed: true })
+      await db.from('violations').update({ violation_type: 'other', notes: DESC }).eq('id', v2.id)
+      await caS.client.rpc('correct_violation_fields', {
+        p_violation_id: v2.id, p_violation_type: 'fire_lane', p_reason: 'a standard code fits this one',
+      })
+      await caS.client.rpc('correct_violation_fields', {
+        p_violation_id: v2.id, p_violation_type: 'other',
+        p_other_description: 'blocking the dumpster gate',
+        p_reason: 'none of the codes fit after all',
+      })
+      const back = await db.from('violations')
+        .select('notes_are_original_other_description').eq('id', v2.id).single()
+      chk('B5.14 🔴 corrected BACK to Other clears the flag',
+        back.data?.notes_are_original_other_description === false,
+        JSON.stringify(back.data))
+      chk('B5.15 …so the print goes back to the plain label',
+        correctionNotesLabel(back.data as never) === 'Notes',
+        correctionNotesLabel(back.data as never))
+      // And away a third time: the ORIGINAL reason is the earliest
+      // old_value, not the latest, across four moves.
+      await caS.client.rpc('correct_violation_fields', {
+        p_violation_id: v2.id, p_violation_type: 'no_parking_zone',
+        p_reason: 'a standard code fits after all',
+      })
+      const third = await db.from('violations')
+        .select('notes_are_original_other_description').eq('id', v2.id).single()
+      chk('B5.16 🔴 other → fire_lane → other → no_parking_zone is stranded again',
+        third.data?.notes_are_original_other_description === true,
+        JSON.stringify(third.data))
+
+      // A violation that was NEVER Other is never labelled.
+      const v3 = await canary({ confirmed: true })
+      await db.from('violations').update({ violation_type: 'fire_lane', notes: 'a note the driver wrote' }).eq('id', v3.id)
+      await caS.client.rpc('correct_violation_fields', {
+        p_violation_id: v3.id, p_violation_type: 'no_parking_zone', p_reason: 'the reason was wrong',
+      })
+      const never = await db.from('violations')
+        .select('notes_are_original_other_description').eq('id', v3.id).single()
+      chk('B5.17 a violation never created as Other is never labelled',
+        never.data?.notes_are_original_other_description === false,
+        JSON.stringify(never.data))
     },
   },
 ]
@@ -518,12 +1083,13 @@ const main = async () => {
   }
   const all = argv.includes('--all')
   const i = argv.indexOf('--step')
-  const want = i >= 0 ? Number(argv[i + 1]) : null
-  if (!all && (want === null || Number.isNaN(want))) {
+  const want = i >= 0 ? (argv[i + 1] ?? '').trim() : null
+  if (!all && !want) {
     console.error('usage: npm run uat -- --step <n> | --all | --list')
     return process.exit(2)
   }
-  const todo = all ? STEPS : STEPS.filter(s => s.n === want)
+  // Case-insensitive so `--step b2` is not a silent "no UAT step".
+  const todo = all ? STEPS : STEPS.filter(s => s.n.toLowerCase() === want!.toLowerCase())
   if (!todo.length) {
     console.error(`no UAT step ${want}. Try --list.`)
     return process.exit(2)

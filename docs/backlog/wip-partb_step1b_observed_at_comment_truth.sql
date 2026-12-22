@@ -1,0 +1,31 @@
+-- ══════════════════════════════════════════════════════════════════════
+-- Part B · STEP 1b — correct a false claim on observed_at's COMMENT
+--
+-- COMMENT ONLY. No DDL, no DML, no grant change, no behaviour change.
+-- Safe to re-run. Apply any time after step 1; it does not block step 2.
+--
+-- WHY
+-- ───
+-- The COMMENT shipped on public.violations.observed_at (Dec 20 batch,
+-- step 1) says the column "carries no column grant, so nothing else can
+-- set it". That is wrong, and it is the kind of wrong that makes a later
+-- reader skip a real check.
+--
+-- MEASURED on a throwaway Postgres 16, 2026-12-21:
+--   GRANT INSERT, UPDATE ON t TO authenticated;
+--   REVOKE UPDATE (some_col) ON t FROM authenticated;
+--   -- as authenticated: UPDATE t SET some_col = now();  -> UPDATE 1
+--   -- pg_class.relacl: authenticated=arw/postgres
+--   -- pg_attribute.attacl for that column: (none)
+-- A column-level REVOKE cannot narrow a table-level grant: it is
+-- accepted, changes nothing, and leaves no catalog trace. And
+-- public.violations holds exactly such a table-level grant, from
+-- migrations/20260722_grant_remediation_deny_by_default.sql.
+--
+-- What actually protects observed_at is unchanged and still good:
+-- B178 denies UPDATE on confirmed rows through RLS, and the stamp is
+-- one-shot inside a 10-minute window. Only the explanation was wrong.
+-- ══════════════════════════════════════════════════════════════════════
+
+COMMENT ON COLUMN public.violations.observed_at IS
+  'When the driver says they OBSERVED the violation, as distinct from created_at, which is when the row was written. Stamped exactly once by set_violation_observed_at() within 10 minutes of the row being created, and changed afterwards only by correct_violation_observed_at(), which is company-admin only, demands a reason and writes an audit row. 🔴 PROTECTION, STATED CORRECTLY (amended 2026-12-21): a CONFIRMED row cannot be updated through RLS at all (B178), which is what keeps this value fixed once the violation is submitted. On a DRAFT row an in-scope role can still write this column directly, because public.violations carries a table-level UPDATE grant to authenticated and a column-level REVOKE cannot narrow a table-level grant -- measured, not assumed. An earlier version of this comment claimed the column "carries no column grant, so nothing else can set it"; that was false.';

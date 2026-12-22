@@ -6,6 +6,8 @@ import PhotoHideDialog from './PhotoHideDialog'
 import AddViolationPhotoButton from './AddViolationPhotoButton'
 import ViolationVoidDialog from './ViolationVoidDialog'
 import { displayTowReason } from '../lib/tow-reasons'
+import ViolationCorrectionPanel from './ViolationCorrectionPanel'
+import { isCorrected, CORRECTED_MARKER } from '../lib/violation-corrections'
 import { formatTimestamp } from '../lib/format-time'
 import { VIOLATION_PHOTO_SELECT, VIOLATION_VIDEO_SELECT, type PhotoRow, isPhotoVisible, isPhotoHidden, addedLaterLabel, hiddenLabel, photoErrorCopy } from '../lib/violation-photos'
 
@@ -45,6 +47,12 @@ type ModalViolation = {
   // media edits on voided violations (the row is treated as not-in-
   // effect; further edits would mislead the audit trail).
   voided_at: string | null
+  // Part B. corrected_at is the marker (a field read, never a join);
+  // tow_ticket_generated is what the correction block keys on -- the FLAG,
+  // not status, because 5 of 35 towed violations have advanced past
+  // status='tow_ticket'.
+  corrected_at: string | null
+  tow_ticket_generated: boolean | null
   photos: Array<{ id: number; url: string }>
   video: { id: number; url: string } | null
 }
@@ -85,6 +93,10 @@ export default function PostConfirmationEditModal({
   const [showVoidDialog, setShowVoidDialog] = useState(false)
   const [hideTarget, setHideTarget] = useState<PhotoRow | null>(null)
 
+  // Part B. One guard, named, used at its render site below — see the
+  // comment there for why it lives in the component, not on the call site.
+  const canCorrect = userRole === 'company_admin' || userRole === 'admin'
+
   useEffect(() => {
     if (open && violationId != null) {
       void load(violationId)
@@ -98,7 +110,7 @@ export default function PostConfirmationEditModal({
   async function load(id: number) {
     setLoading(true)
     const { data, error } = await supabase.from('violations')
-      .select(`id, plate, violation_type, property, location, notes, driver_name, vehicle_color, vehicle_make, vehicle_model, created_at, observed_at, observed_at_corrected_at, voided_at, ${VIOLATION_PHOTO_SELECT}, ${VIOLATION_VIDEO_SELECT}`)
+      .select(`id, plate, violation_type, property, location, notes, driver_name, vehicle_color, vehicle_make, vehicle_model, created_at, observed_at, observed_at_corrected_at, voided_at, corrected_at, tow_ticket_generated, ${VIOLATION_PHOTO_SELECT}, ${VIOLATION_VIDEO_SELECT}`)
       .eq('id', id)
       .single()
     setLoading(false)
@@ -126,6 +138,9 @@ export default function PostConfirmationEditModal({
       observed_at: data.observed_at ?? null,
       observed_at_corrected_at: data.observed_at_corrected_at ?? null,
       voided_at: (data as { voided_at?: string | null }).voided_at ?? null,
+      corrected_at: (data as { corrected_at?: string | null }).corrected_at ?? null,
+      tow_ticket_generated:
+        (data as { tow_ticket_generated?: boolean | null }).tow_ticket_generated ?? null,
       photos: activePhotos.map(p => ({ id: p.id, url: p.photo_url })),
       video: activeVideos[0]
         ? { id: activeVideos[0].id, url: activeVideos[0].video_url }
@@ -231,7 +246,12 @@ export default function PostConfirmationEditModal({
                 </div>
                 <div>
                   <p style={fieldLabel}>Recorded</p>
-                  <p style={fieldVal}>{formatTimestamp(violation.created_at)}</p>
+                  <p style={fieldVal}>
+                    {formatTimestamp(violation.created_at)}
+                    {isCorrected(violation) && (
+                      <span style={{ color: '#fbbf24', fontWeight: 'normal' }}> · {CORRECTED_MARKER}</span>
+                    )}
+                  </p>
                 </div>
                 <div>
                   <p style={fieldLabel}>Observed</p>
@@ -244,6 +264,37 @@ export default function PostConfirmationEditModal({
                 </div>
               </div>
             </div>
+
+            {/* ── Part B: corrections ──────────────────────────────
+                🔴 THE GATE IS HERE, INSIDE THE COMPONENT, not on the call
+                site -- Jose's Dec 21 ruling. Today this modal is mounted
+                once, in app/company_admin/page.tsx, but EditableRole
+                admits 'manager' and 'admin', and app/manager/page.tsx
+                carries a B182 note explaining PMs were deliberately
+                denied authority over evidence. A gate on the call site
+                would let a future manager mount inherit correction
+                authority in silence.
+
+                'admin' is included because it is the super-admin and
+                correct_violation_fields() accepts it; the audit row
+                carries the acting email either way (B33). */}
+            {canCorrect && (
+              <ViolationCorrectionPanel
+                violationId={violation.id}
+                current={{
+                  violation_type: violation.violation_type,
+                  location: violation.location,
+                  vehicle_make: violation.vehicle_make,
+                  vehicle_model: violation.vehicle_model,
+                  vehicle_color: violation.vehicle_color,
+                  notes: violation.notes,
+                  corrected_at: violation.corrected_at,
+                  voided_at: violation.voided_at,
+                  tow_ticket_generated: violation.tow_ticket_generated,
+                }}
+                onCorrected={() => { void load(violation.id) }}
+              />
+            )}
 
             <p style={{ color: '#555', fontSize: '10px', textTransform: 'uppercase', letterSpacing: '0.06em', margin: '0 0 6px' }}>
               Photos {violation.photos.length > 0 ? `(${violation.photos.length})` : ''}

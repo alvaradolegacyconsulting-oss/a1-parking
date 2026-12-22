@@ -1,6 +1,14 @@
 import { createSupabaseServerClient } from '../../../lib/server-auth'
 import { redirect } from 'next/navigation'
 import { displayTowReason } from '../../../lib/tow-reasons'
+import {
+  CORRECTED_MARKER,
+  hasCorrectionsOnTicket,
+  ORIGINAL_OTHER_DESCRIPTION_LABEL,
+  resolveOtherDescription,
+  notesAreStrandedOtherDescription,
+  type CorrectionsView,
+} from '../../../lib/violation-corrections'
 import { formatTimestamp, formatDateTimeShort } from '../../../lib/format-time'
 import { addedLaterLabel } from '../../../lib/violation-photos'
 import { formatTicketNumber } from '../../../lib/format-ticket-number'
@@ -66,6 +74,16 @@ interface PmViolation {
   // Optional on purpose so this page is correct either way.
   observed_at?: string | null
   observed_at_corrected_at?: string | null
+  // Part B. 🔴 ABSENT, not null, until step 4b is applied — this reader
+  // projects an EXPLICIT key list, which is exactly how observed_at went
+  // missing from the motorist ticket for a day. Optional for that reason.
+  //
+  // 🔴 AND THERE IS NO corrected_at HERE ON PURPOSE. The column exists on
+  // violations but this reader does not project it, and declaring it
+  // would let `v.corrected_at` compile on this page while always being
+  // undefined. The marker reads corrections_view instead — see
+  // hasCorrectionsOnTicket.
+  corrections_view?: CorrectionsView | null
   tow_ticket_generated_at: string | null
   was_authorized_at_time: boolean | null
   decline_reason: string | null
@@ -203,9 +221,34 @@ function PmTicketView({ violation: v, photos }: { violation: PmViolation; photos
         </Section>
 
         <Section title="Violation">
-          <Field label="Type" value={displayTowReason(v.violation_type)} />
+          <Field
+            label="Type"
+            value={
+              displayTowReason(v.violation_type) +
+              (hasCorrectionsOnTicket(v) ? ` · ${CORRECTED_MARKER}` : '')
+            }
+          />
+          {/* The "Other" description, resolved by the ONE rule: latest
+              correction to Other, else notes. A row created as Other keeps
+              its description in notes; a row corrected to Other keeps it on
+              the correction row. */}
+          {resolveOtherDescription(v) ? (
+            <Field label="Description" value={resolveOtherDescription(v) as string} span2 />
+          ) : null}
           <Field label="Location / Space" value={v.location || '—'} />
-          <Field label="Notes" value={v.notes || 'No additional notes.'} span2 />
+          {/* 🔴 THE NOTES LABEL CHANGES WHEN THE REASON WAS CORRECTED AWAY
+              FROM "Other". Notes are add-only and the original is never
+              edited, so a create-form Other description stays there after
+              the reason moves on — and unlabelled it reads as a
+              description of the CURRENT reason, which it is not. The
+              server decides this (it needs the ORIGINAL reason, not just
+              "was corrected away at some point"); this only reads the
+              flag. */}
+          <Field
+            label={notesAreStrandedOtherDescription(v) ? ORIGINAL_OTHER_DESCRIPTION_LABEL : 'Notes'}
+            value={v.notes || 'No additional notes.'}
+            span2
+          />
           {/* 🔴 WAS label="Observed" reading created_at — the recorded
               time under an observed label, on the summary a property
               manager reads. Corrected 2026-12-20: the recorded time is

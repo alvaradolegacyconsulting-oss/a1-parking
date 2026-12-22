@@ -10,6 +10,7 @@ import { formatTicketNumber } from '../lib/format-ticket-number'
 import { formatTimestamp, formatDate, formatTime, formatDateTimeShort, observedRecordedFull } from '../lib/format-time'
 import { observedWindow, toLocalInputValue, fromLocalInputValue, checkObservedWindow, observedErrorCopy, OBSERVED_LOOKBACK_HOURS } from '../lib/observed-time'
 import { TOW_REASONS, RESTRICTED_ON_OVERRIDE, displayTowReason, OTHER_NOTE_MIN_LENGTH, type TowReasonCode } from '../lib/tow-reasons'
+import { CORRECTED_MARKER, correctionNotesLabel } from '../lib/violation-corrections'
 import { uploadVideoResumable } from '../lib/video-upload'
 import { useResolvedLogo, getCachedLogoUrl, getPlatformLogoUrl } from '../lib/logo'
 import ViolationReviewScreen, { ReviewViolation } from '../components/ViolationReviewScreen'
@@ -610,7 +611,7 @@ export default function DriverPortal() {
       // B78 Path A: SELECT widened with vehicle_* so drafts-resume-then-confirm
       // path carries the at-scene fields into ReviewViolation → ticketTarget.
       const { data } = await supabase.from('violations')
-        .select(`id, plate, violation_type, property, location, notes, driver_name, created_at, observed_at, observed_at_corrected_at, vehicle_color, vehicle_make, vehicle_model, vehicle_year, ${VIOLATION_PHOTO_SELECT}, ${VIOLATION_VIDEO_SELECT}`)
+        .select(`id, plate, violation_type, property, location, notes, driver_name, created_at, observed_at, observed_at_corrected_at, corrected_at, notes_are_original_other_description, vehicle_color, vehicle_make, vehicle_model, vehicle_year, ${VIOLATION_PHOTO_SELECT}, ${VIOLATION_VIDEO_SELECT}`)
         .eq('is_confirmed', false)
         .eq('driver_name', d.name)
         .gte('created_at', since)
@@ -1786,7 +1787,7 @@ export default function DriverPortal() {
     // B78 Path A: SELECT widened with vehicle_color/make/model/year so the
     // refreshed ReviewViolation carries the at-scene fields downstream.
     const { data, error } = await supabase.from('violations')
-      .select(`id, plate, violation_type, property, location, notes, video_url, driver_name, created_at, observed_at, observed_at_corrected_at, vehicle_color, vehicle_make, vehicle_model, vehicle_year, ${VIOLATION_PHOTO_SELECT}, ${VIOLATION_VIDEO_SELECT}`)
+      .select(`id, plate, violation_type, property, location, notes, video_url, driver_name, created_at, observed_at, observed_at_corrected_at, corrected_at, notes_are_original_other_description, vehicle_color, vehicle_make, vehicle_model, vehicle_year, ${VIOLATION_PHOTO_SELECT}, ${VIOLATION_VIDEO_SELECT}`)
       .eq('id', reviewViolation.id)
       .single()
     if (error || !data) { console.error('[refetchReviewViolation] failed:', error?.message); return }
@@ -1858,7 +1859,7 @@ export default function DriverPortal() {
     if (!driver?.name) { setUnconfirmedDrafts([]); return }
     const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
     const { data } = await supabase.from('violations')
-      .select(`id, plate, violation_type, property, location, notes, driver_name, created_at, observed_at, observed_at_corrected_at, ${VIOLATION_PHOTO_SELECT}, ${VIOLATION_VIDEO_SELECT}`)
+      .select(`id, plate, violation_type, property, location, notes, driver_name, created_at, observed_at, observed_at_corrected_at, corrected_at, notes_are_original_other_description, ${VIOLATION_PHOTO_SELECT}, ${VIOLATION_VIDEO_SELECT}`)
       .eq('is_confirmed', false)
       .eq('driver_name', driver.name)
       .gte('created_at', since)
@@ -2111,7 +2112,9 @@ export default function DriverPortal() {
       `Type: ${displayTowReason(v.violation_type)}`,
       `Location: ${v.location || '—'}`,
       `Property: ${v.property || '—'}`,
-      `Notes: ${v.notes || 'None'}`,
+      // Step 5: the printed ticket labels a stranded Other description
+      // rather than letting it read as a note about the CURRENT reason.
+      `${correctionNotesLabel(v)}: ${v.notes || 'None'}`,
       ``,
       `STORAGE / IMPOUND`,
       `Facility: ${storage?.name || '—'}`,
@@ -2194,7 +2197,7 @@ export default function DriverPortal() {
         <div class="g2">
           <div class="f"><label>Type</label><span>${displayTowReason(v.violation_type)}</span></div>
           <div class="f"><label>Location / Space</label><span>${v.location || '—'}</span></div>
-          <div class="f" style="grid-column:span 2"><label>Notes</label><span>${v.notes || 'No additional notes.'}</span></div>
+          <div class="f" style="grid-column:span 2"><label>${correctionNotesLabel(v)}</label><span>${v.notes || 'No additional notes.'}</span></div>
         </div>
       </div>
       <div class="sec">
@@ -3772,6 +3775,7 @@ export default function DriverPortal() {
                       <p style={{ color: '#fbbf24', fontSize: '10px', margin: '0 0 2px' }}>
                         Observed {formatDateTimeShort(v.observed_at as string)}
                         {v.observed_at_corrected_at ? <span style={{ color:'#888' }}> · corrected</span> : null}
+                        {v.corrected_at ? <span style={{ color:'#fbbf24' }}> · {CORRECTED_MARKER}</span> : null}
                       </p>
                     ) : (
                       <p style={{ color: '#555', fontSize: '10px', margin: '0 0 2px' }}>Observed not captured</p>
