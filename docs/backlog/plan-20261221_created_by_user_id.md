@@ -1,6 +1,17 @@
 # GO-ready plan — `violations.created_by_user_id`
 
-**Dec 21, 2026 · approved in principle by Jose on Dec 21 ("Yes, build it… separate step after today's batch, not blocking"). Scheduled: not today; likely alongside the pipeline overnight session. Nothing built.**
+**Dec 21, 2026 · approved in principle by Jose on Dec 21 ("Yes, build it… separate step after today's batch, not blocking").**
+
+🔴 **DEFERRED by Jose, Dec 23, 2026.** Not scheduled. Nothing built.
+
+🔴 **Apply window, when it is scheduled: 06:00–10:00 Houston — the standing rule
+for any database change.** The earlier note scheduling this "alongside the
+pipeline overnight session" is **struck**; it was wrong for this tenant. A1's
+drivers work nights: of their 219 violations, **158 (72%) were written between
+20:00 and 03:00**, peaking 21:00–23:00 (85 tickets). The 06:00–10:00 window
+holds **2 tickets in the entire dataset** (06:00 = 0, 07:00 = 2, 08:00 = 0,
+09:00 = 0). Step 1 puts a BEFORE INSERT trigger on the table drivers write in
+the field, so the apply hour is a safety property, not a convenience.
 
 ---
 
@@ -35,6 +46,15 @@ Read-only survey across every company, Dec 21:
   and id 84 `Prince fair`. **Both resolve correctly today.** Driver 85
   `Alexsandra hidalgo` is `is_active = false`, which also explains the 11
   violations whose `driver_name` matches no active driver row.
+
+  🔴 **Correction, Dec 23 (Jose):** those 11 violations are **not**
+  un-annotatable. An earlier report claimed no one could add photos to
+  them; that was wrong. The driver-identity branch gates the **driver**
+  path only. `add_violation_photo` allows "a company admin in the same
+  company at any time; super-admin always" (its own COMMENT), and the CA's
+  own creation path writes `violation_photos` directly. The CA can add
+  photos to all 11 today. What is lost is only the *driver's* ability to
+  annotate their own older work.
 - **No company has duplicate `drivers` rows for one email.**
 - Across the whole database, **the only active driver with a blank name
   was id 81** (Test-LEGACY).

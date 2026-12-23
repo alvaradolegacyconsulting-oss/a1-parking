@@ -2,6 +2,9 @@
 import React, { useState, useEffect, useRef } from 'react'
 import { supabase } from '../supabase'
 import { getThemeColor } from '../lib/theme'
+import {
+  auditCoverageLine, auditEmptyMessage, auditFloorFor, fetchAuditPage, matchesAuditSearch,
+} from '../lib/audit-log-view'
 import { QRCodeCanvas } from 'qrcode.react'
 import { assignPropertyToDrivers } from '../lib/driver-property-assign'
 import CaPlateActivityTab from '../components/CaPlateActivityTab'
@@ -527,6 +530,15 @@ export default function CompanyAdminPortal() {
   const [auditDateFilter, setAuditDateFilter] = useState('week')
   const [auditSearch, setAuditSearch] = useState('')
   const [auditLoaded, setAuditLoaded] = useState(false)
+  // Dec 23 — bounded, honest audit read. See app/lib/audit-log-view.ts.
+  // 🔴 companyAuditLogs now holds the rows AS FETCHED; the company-scope
+  // filter moved into the render so the coverage line reports reach, not
+  // survivors.
+  const [auditCeiling, setAuditCeiling] = useState<string | null>(null)
+  const [auditExhausted, setAuditExhausted] = useState(false)
+  const [auditOldest, setAuditOldest] = useState<string | null>(null)
+  const [auditError, setAuditError] = useState<string | null>(null)
+  const [auditLoadingMore, setAuditLoadingMore] = useState(false)
   const [showActiveProps, setShowActiveProps] = useState(true)
   const [showActiveCompanyUsers, setShowActiveCompanyUsers] = useState(true)
   const [collapsedCAGroups, setCollapsedCAGroups] = useState<Set<string>>(new Set())
@@ -670,6 +682,12 @@ export default function CompanyAdminPortal() {
   // fires when the user returns from Stripe Portal (?from=portal in
   // the URL) so post-Portal changes surface immediately.
   useEffect(() => { if (activeTab === 'billing') loadBillingData() }, [activeTab])
+  // Dec 23 — the audit read is driven by the SERVER-side range, so a
+  // date-tab change must refetch. It used to load once per click only.
+  useEffect(() => {
+    if (activeTab === 'manage' && manageSection === 'auditlog') fetchCompanyAuditLogs()
+     
+  }, [activeTab, manageSection, auditDateFilter])
 
   // B66.4 — URL-param tab restore for the Stripe Portal return-trip.
   // /api/billing/portal-session sets return_url to
@@ -1167,21 +1185,62 @@ export default function CompanyAdminPortal() {
     }])
   }
 
+  // 🔴 The date range goes to the SERVER now. It used to be applied in
+  // the render to whatever the newest 200 rows happened to be.
+  //
+  // 🔴 Measured Dec 23: RLS returns only rows THIS VIEWER AUTHORED (97
+  // rows, 1 distinct actor), so the companyUsers email list below can
+  // never match anybody else and the view is the CA's own history. Hence
+  // "Your recent activity". Showing the company's activity needs
+  // audit_logs.company_id — the Oct 12 arc, still deferred. See
+  // docs/backlog/audit-view-company-scoping-arc.md.
   async function fetchCompanyAuditLogs() {
     setAuditLoaded(false)
+    setAuditError(null)
+    const ceiling = new Date().toISOString()
+    const page = await fetchAuditPage(supabase, {
+      floor: auditFloorFor(auditDateFilter), ceiling, offset: 0,
+    })
+    setAuditCeiling(ceiling)
+    if (page.error) {
+      setAuditError(page.error)
+      setCompanyAuditLogs([]); setAuditOldest(null); setAuditExhausted(false)
+      setAuditLoaded(true)
+      return
+    }
+    setCompanyAuditLogs(page.rows)
+    setAuditExhausted(page.exhausted)
+    setAuditOldest(page.rows.length ? page.rows[page.rows.length - 1].created_at : null)
+    setAuditLoaded(true)
+  }
+
+  async function loadOlderCompanyAuditLogs() {
+    if (!auditCeiling || auditExhausted || auditLoadingMore) return
+    setAuditLoadingMore(true)
+    setAuditError(null)
+    const page = await fetchAuditPage(supabase, {
+      floor: auditFloorFor(auditDateFilter), ceiling: auditCeiling, offset: companyAuditLogs.length,
+    })
+    if (page.error) { setAuditError(page.error); setAuditLoadingMore(false); return }
+    const merged = [...companyAuditLogs, ...page.rows]
+    setCompanyAuditLogs(merged)
+    setAuditExhausted(page.exhausted)
+    setAuditOldest(merged.length ? merged[merged.length - 1].created_at : null)
+    setAuditLoadingMore(false)
+  }
+
+  /**
+   * The company-scope filter that used to live inside the fetch.
+   * 🔴 On the render side now, so the coverage line states what was
+   * fetched rather than what survived.
+   */
+  function auditRowsForCompany(rows: any[]): any[] {
     const userEmails = companyUsers.map(u => (u.email || '').toLowerCase())
     const companyName = (role?.company || '').toLowerCase()
-    const { data } = await supabase
-      .from('audit_logs')
-      .select('*')
-      .order('created_at', { ascending: false })
-      .limit(200)
-    const filtered = (data || []).filter(log =>
+    return rows.filter(log =>
       userEmails.includes((log.user_email || '').toLowerCase()) ||
-      JSON.stringify(log.new_values || {}).toLowerCase().includes(companyName)
+      (!!companyName && JSON.stringify(log.new_values || {}).toLowerCase().includes(companyName))
     )
-    setCompanyAuditLogs(filtered)
-    setAuditLoaded(true)
   }
 
   // B66.4 — Billing tab loader. Reads the companies row for the
@@ -5160,7 +5219,7 @@ export default function CompanyAdminPortal() {
                   the existing audit-log render (activeTab='manage' +
                   manageSection='auditlog') so no content duplication. */}
               <button style={styleFor(activeTab === 'manage' && manageSection === 'auditlog')}
-                onClick={() => { goto('manage', 'auditlog'); fetchCompanyAuditLogs() }}>Audit</button>
+                onClick={() => goto('manage', 'auditlog')}>Your Activity</button>
             </div>
           )
         })()}
@@ -9074,21 +9133,22 @@ export default function CompanyAdminPortal() {
 
             {/* SECTION 6 — Audit Log */}
             {manageSection === 'auditlog' && (() => {
-              const today = new Date(); today.setHours(0,0,0,0)
-              const week = new Date(); week.setDate(week.getDate()-7)
-              const month = new Date(); month.setMonth(month.getMonth()-1)
-              const filtered = companyAuditLogs.filter(log => {
-                const d = new Date(log.created_at)
-                const inPeriod = auditDateFilter === 'today' ? d >= today : auditDateFilter === 'week' ? d >= week : auditDateFilter === 'month' ? d >= month : true
-                if (!inPeriod) return false
-                if (!auditSearch) return true
-                const q = auditSearch.toLowerCase()
-                return (log.user_email || '').toLowerCase().includes(q) ||
-                  (log.action || '').toLowerCase().includes(q) ||
-                  JSON.stringify(log.new_values || {}).toLowerCase().includes(q)
-              })
+              // 🔴 The date range is applied by the SERVER now. Here: the
+              // company scope, then the search box — and the search box
+              // only ever sees rows already loaded.
+              const forCompany = auditRowsForCompany(companyAuditLogs)
+              const filtered = forCompany.filter(log => matchesAuditSearch(log, auditSearch))
+              const coverage = auditCoverageLine(auditDateFilter, auditExhausted, auditOldest, companyAuditLogs.length)
               return (
                 <div>
+                  {/* 🔴 The honest name. RLS returns only rows this viewer
+                      authored (measured Dec 23: 1 distinct actor). */}
+                  <div style={{ marginBottom:'10px' }}>
+                    <p style={{ color:'white', fontWeight:'bold', fontSize:'14px', margin:'0 0 2px' }}>Your recent activity</p>
+                    <p style={{ color:'#888', fontSize:'11px', margin:'0', lineHeight:'1.5' }}>
+                      Entries you created. Actions taken by your managers, drivers or residents are not shown here.
+                    </p>
+                  </div>
                   <div style={{ display:'flex', gap:'4px', background:'#1e2535', borderRadius:'8px', padding:'3px', marginBottom:'10px' }}>
                     {[{k:'today',l:'Today'},{k:'week',l:'This Week'},{k:'month',l:'Month'},{k:'all',l:'All'}].map(f => (
                       <button key={f.k} onClick={() => setAuditDateFilter(f.k)}
@@ -9097,12 +9157,24 @@ export default function CompanyAdminPortal() {
                       </button>
                     ))}
                   </div>
-                  <input value={auditSearch} onChange={e => setAuditSearch(e.target.value)} placeholder="Search email, action..." style={{ ...inp, marginBottom:'10px' }} />
+                  <input value={auditSearch} onChange={e => setAuditSearch(e.target.value)} placeholder="Search email, action, record id, values, notes..." style={{ ...inp, marginBottom:'10px' }} />
+
+                  {auditLoaded && !auditError && coverage && (
+                    <p style={{ color:'#555', fontSize:'10px', margin:'0 0 10px' }}>{coverage}</p>
+                  )}
+
                   {!auditLoaded ? (
                     <p style={{ color:'#555', fontSize:'13px', textAlign:'center', margin:'32px 0' }}>Loading...</p>
+                  ) : auditError ? (
+                    /* 🔴 Failed-to-load is its own state. */
+                    <div style={{ background:'#3a1a1a', border:'1px solid #b71c1c', borderRadius:'10px', padding:'20px', textAlign:'center' }}>
+                      <p style={{ color:'#f44336', fontSize:'12px', margin:'0 0 8px' }}>Could not load your activity.</p>
+                      <p style={{ color:'#aaa', fontSize:'10px', margin:'0 0 10px', fontFamily:'Courier New', wordBreak:'break-all' }}>{auditError}</p>
+                      <button onClick={() => fetchCompanyAuditLogs()} style={{ padding:'6px 14px', border:'1px solid #b71c1c', borderRadius:'6px', cursor:'pointer', fontSize:'11px', fontWeight:'bold', background:'transparent', color:'#f44336', fontFamily:'Arial' }}>Try again</button>
+                    </div>
                   ) : filtered.length === 0 ? (
                     <div style={{ background:'#161b26', border:'1px solid #2a2f3d', borderRadius:'10px', padding:'32px', textAlign:'center' }}>
-                      <p style={{ color:'#555', fontSize:'13px', margin:'0' }}>No activity for this period</p>
+                      <p style={{ color:'#555', fontSize:'13px', margin:'0' }}>{auditEmptyMessage({ tab: auditDateFilter, search: auditSearch, exhausted: auditExhausted, fetchedCount: companyAuditLogs.length, oldestFetched: auditOldest })}</p>
                     </div>
                   ) : filtered.map((log, i) => {
                     const vals = log.new_values ? Object.entries(log.new_values as Record<string,unknown>).map(([k,v]) => `${k}: ${v}`).join(' · ') : ''
@@ -9117,6 +9189,13 @@ export default function CompanyAdminPortal() {
                       </div>
                     )
                   })}
+
+                  {auditLoaded && !auditError && !auditExhausted && companyAuditLogs.length > 0 && (
+                    <button onClick={() => loadOlderCompanyAuditLogs()} disabled={auditLoadingMore}
+                      style={{ width:'100%', padding:'10px', border:'1px solid #2a2f3d', borderRadius:'8px', cursor: auditLoadingMore ? 'default' : 'pointer', fontSize:'11px', fontWeight:'bold', background:'#161b26', color: auditLoadingMore ? '#555' : '#C9A227', fontFamily:'Arial', marginTop:'4px' }}>
+                      {auditLoadingMore ? 'Loading older entries...' : 'Load older entries'}
+                    </button>
+                  )}
                 </div>
               )
             })()}

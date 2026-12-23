@@ -9,6 +9,7 @@
     "start": "next start",
     "lint": "eslint",
     "verify:deployed": "tsx scripts/verify-deployed-commit.ts",
+    "verify:audit": "tsx --env-file=.env.local scripts/verify-audit-screens.ts",
     "verify:routes": "next build && tsx scripts/verify-route-exposure.ts",
     "verify:redirects": "next build && tsx scripts/verify-operators-redirects.ts",
     "verify:selfserve": "tsx scripts/verify-self-serve-door.ts",

@@ -15,6 +15,10 @@ import PropertyCascadeDialog from '../components/PropertyCascadeDialog'
 import CredentialsModal from '../components/CredentialsModal'
 import { generateTempPassword } from '../lib/temp-password'
 import { formatTimestamp } from '../lib/format-time'
+import {
+  AUDIT_NOISY_ACTIONS, auditCoverageLine, auditEmptyMessage, auditFloorFor,
+  countAuditAction, fetchAuditPage, matchesAuditSearch,
+} from '../lib/audit-log-view'
 
 // Permit-tier helpers (Slice 1 Commit 2 Part B).
 //
@@ -123,6 +127,18 @@ export default function AdminPortal() {
   const [auditDateFilter, setAuditDateFilter] = useState('week')
   const [auditSearch, setAuditSearch] = useState('')
   const [auditLoaded, setAuditLoaded] = useState(false)
+  // Dec 23 — bounded, honest audit read. See app/lib/audit-log-view.ts.
+  // auditCeiling is PINNED per view so offset paging cannot repeat or
+  // skip a row when a new entry lands mid-session.
+  const [auditCeiling, setAuditCeiling] = useState<string | null>(null)
+  const [auditExhausted, setAuditExhausted] = useState(false)
+  const [auditOldest, setAuditOldest] = useState<string | null>(null)
+  const [auditError, setAuditError] = useState<string | null>(null)
+  const [auditLoadingMore, setAuditLoadingMore] = useState(false)
+  // Visitor TOS rows are 51.5% of the newest 200. Hidden by default,
+  // behind a switch that says how many it is hiding.
+  const [auditShowTos, setAuditShowTos] = useState(false)
+  const [auditTosHidden, setAuditTosHidden] = useState<number | null>(null)
 
   const [platformSettings, setPlatformSettings] = useState<any>({})
   const [platformMsg, setPlatformMsg] = useState('')
@@ -154,7 +170,11 @@ export default function AdminPortal() {
   const [savePropertySubmitting, setSavePropertySubmitting] = useState(false)
 
   useEffect(() => { loadAdmin() }, [])
-  useEffect(() => { if (activeTab === 'auditlog') fetchAuditLogs() }, [activeTab])
+  // Refetch on tab open, on a date-range change, and on the TOS switch —
+  // all three change what the SERVER must return, not just what is shown.
+  // Not on auditSearch: search filters what is already loaded, and the
+  // empty state says so.
+  useEffect(() => { if (activeTab === 'auditlog') fetchAuditLogs() }, [activeTab, auditDateFilter, auditShowTos])
   useEffect(() => { if (activeTab === 'analytics' && companies.length > 0) fetchAdminAnalytics() }, [activeTab, companies])
 
   async function loadAdmin() {
@@ -184,15 +204,47 @@ export default function AdminPortal() {
     }])
   }
 
+  // 🔴 The date range now goes to the SERVER. It used to be applied in
+  // the render to whatever the newest 100 rows happened to be, which at
+  // 250-520 rows/day meant "This Week" covered about 11 hours.
   async function fetchAuditLogs() {
     setAuditLoaded(false)
-    const { data } = await supabase
-      .from('audit_logs')
-      .select('*')
-      .order('created_at', { ascending: false })
-      .limit(100)
-    setAllAuditLogs(data || [])
+    setAuditError(null)
+    const ceiling = new Date().toISOString()
+    const floor = auditFloorFor(auditDateFilter)
+    const exclude = auditShowTos ? [] : AUDIT_NOISY_ACTIONS
+    const page = await fetchAuditPage(supabase, { floor, ceiling, offset: 0, excludeActions: exclude })
+    setAuditCeiling(ceiling)
+    if (page.error) {
+      // Third outcome: a read failure is not an empty log.
+      setAuditError(page.error)
+      setAllAuditLogs([]); setAuditOldest(null); setAuditExhausted(false)
+      setAuditLoaded(true)
+      return
+    }
+    setAllAuditLogs(page.rows)
+    setAuditExhausted(page.exhausted)
+    setAuditOldest(page.rows.length ? page.rows[page.rows.length - 1].created_at : null)
+    setAuditTosHidden(auditShowTos ? null : await countAuditAction(supabase, 'VISITOR_TOS_ACCEPTED', floor, ceiling))
     setAuditLoaded(true)
+  }
+
+  async function loadOlderAuditLogs() {
+    if (!auditCeiling || auditExhausted || auditLoadingMore) return
+    setAuditLoadingMore(true)
+    setAuditError(null)
+    const page = await fetchAuditPage(supabase, {
+      floor: auditFloorFor(auditDateFilter),
+      ceiling: auditCeiling,
+      offset: allAuditLogs.length,
+      excludeActions: auditShowTos ? [] : AUDIT_NOISY_ACTIONS,
+    })
+    if (page.error) { setAuditError(page.error); setAuditLoadingMore(false); return }
+    const merged = [...allAuditLogs, ...page.rows]
+    setAllAuditLogs(merged)
+    setAuditExhausted(page.exhausted)
+    setAuditOldest(merged.length ? merged[merged.length - 1].created_at : null)
+    setAuditLoadingMore(false)
   }
 
   async function fetchPlatformSettings() {
@@ -1862,20 +1914,12 @@ export default function AdminPortal() {
 
         {/* ── AUDIT LOG ── */}
         {activeTab === 'auditlog' && (() => {
-          const today = new Date(); today.setHours(0,0,0,0)
-          const week = new Date(); week.setDate(week.getDate()-7)
-          const month = new Date(); month.setMonth(month.getMonth()-1)
-          const filtered = allAuditLogs.filter(log => {
-            const d = new Date(log.created_at)
-            const inPeriod = auditDateFilter === 'today' ? d >= today : auditDateFilter === 'week' ? d >= week : auditDateFilter === 'month' ? d >= month : true
-            if (!inPeriod) return false
-            if (!auditSearch) return true
-            const q = auditSearch.toLowerCase()
-            return (log.user_email || '').toLowerCase().includes(q) ||
-              (log.action || '').toLowerCase().includes(q) ||
-              (log.table_name || '').toLowerCase().includes(q) ||
-              JSON.stringify(log.new_values || {}).toLowerCase().includes(q)
-          })
+          // 🔴 The date range is applied by the SERVER now (see
+          // fetchAuditLogs). This filter is the search box ONLY, and the
+          // search box can only ever see rows already loaded — which is
+          // why auditEmptyMessage says so instead of claiming "no results".
+          const filtered = allAuditLogs.filter(log => matchesAuditSearch(log, auditSearch))
+          const coverage = auditCoverageLine(auditDateFilter, auditExhausted, auditOldest, allAuditLogs.length)
           return (
             <div>
               <div style={{ display:'flex', gap:'4px', background:'#1e2535', borderRadius:'8px', padding:'3px', marginBottom:'10px' }}>
@@ -1886,11 +1930,42 @@ export default function AdminPortal() {
                   </button>
                 ))}
               </div>
-              <input value={auditSearch} onChange={e => setAuditSearch(e.target.value)} placeholder="Search email, action, table, values..." style={{ ...inp, marginBottom:'10px' }} />
+              <input value={auditSearch} onChange={e => setAuditSearch(e.target.value)} placeholder="Search email, action, table, record id, values, notes..." style={{ ...inp, marginBottom:'10px' }} />
+
+              {/* Visitor TOS switch. Excluded in the query, counted out loud. */}
+              <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', gap:'8px', marginBottom:'10px', padding:'8px 10px', background:'#161b26', border:'1px solid #2a2f3d', borderRadius:'8px' }}>
+                <span style={{ color:'#888', fontSize:'10px' }}>
+                  {auditShowTos
+                    ? 'Visitor TOS acceptances are shown.'
+                    : auditTosHidden === null
+                      ? 'Visitor TOS acceptances are hidden (count unavailable).'
+                      : `${auditTosHidden} visitor TOS acceptance${auditTosHidden === 1 ? '' : 's'} hidden in this range.`}
+                </span>
+                <button onClick={() => setAuditShowTos(v => !v)}
+                  style={{ padding:'5px 10px', border:'1px solid #2a2f3d', borderRadius:'6px', cursor:'pointer', fontSize:'10px', fontWeight:'bold', background:'transparent', color:'#C9A227', fontFamily:'Arial', flexShrink:0 }}>
+                  {auditShowTos ? 'Hide' : 'Show'}
+                </button>
+              </div>
+
+              {auditLoaded && !auditError && coverage && (
+                <p style={{ color:'#555', fontSize:'10px', margin:'0 0 10px' }}>{coverage}</p>
+              )}
+
               {!auditLoaded ? (
                 <p style={{ color:'#555', fontSize:'13px', textAlign:'center', margin:'32px 0' }}>Loading...</p>
+              ) : auditError ? (
+                /* 🔴 Failed-to-load is its own state. A read error rendered
+                   as emptiness is how "could not read" becomes "nothing
+                   happened". */
+                <div style={{ ...card, border:'1px solid #b71c1c', background:'#3a1a1a' }}>
+                  <p style={{ color:'#f44336', fontSize:'12px', margin:'0 0 8px', textAlign:'center' }}>Could not load the audit log.</p>
+                  <p style={{ color:'#aaa', fontSize:'10px', margin:'0 0 10px', textAlign:'center', fontFamily:'Courier New', wordBreak:'break-all' }}>{auditError}</p>
+                  <p style={{ textAlign:'center', margin:'0' }}>
+                    <button onClick={() => fetchAuditLogs()} style={{ padding:'6px 14px', border:'1px solid #b71c1c', borderRadius:'6px', cursor:'pointer', fontSize:'11px', fontWeight:'bold', background:'transparent', color:'#f44336', fontFamily:'Arial' }}>Try again</button>
+                  </p>
+                </div>
               ) : filtered.length === 0 ? (
-                <div style={card}><p style={{ color:'#555', fontSize:'13px', margin:'0', textAlign:'center' }}>No audit entries for this period</p></div>
+                <div style={card}><p style={{ color:'#555', fontSize:'13px', margin:'0', textAlign:'center' }}>{auditEmptyMessage({ tab: auditDateFilter, search: auditSearch, exhausted: auditExhausted, fetchedCount: allAuditLogs.length, oldestFetched: auditOldest })}</p></div>
               ) : filtered.map((log, i) => {
                 const vals = log.new_values ? Object.entries(log.new_values as Record<string,unknown>).map(([k,v]) => `${k}: ${v}`).join(' · ') : ''
                 return (
@@ -1905,6 +1980,13 @@ export default function AdminPortal() {
                   </div>
                 )
               })}
+
+              {auditLoaded && !auditError && !auditExhausted && allAuditLogs.length > 0 && (
+                <button onClick={() => loadOlderAuditLogs()} disabled={auditLoadingMore}
+                  style={{ width:'100%', padding:'10px', border:'1px solid #2a2f3d', borderRadius:'8px', cursor: auditLoadingMore ? 'default' : 'pointer', fontSize:'11px', fontWeight:'bold', background:'#161b26', color: auditLoadingMore ? '#555' : '#C9A227', fontFamily:'Arial', marginTop:'4px' }}>
+                  {auditLoadingMore ? 'Loading older entries...' : 'Load older entries'}
+                </button>
+              )}
             </div>
           )
         })()}
